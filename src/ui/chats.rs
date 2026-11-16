@@ -190,7 +190,9 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
                             palette.text,
                             buttons_width,
                         );
-                    } else if app.page != Page::Calls && (app.show_archived || app.locked_folder) {
+                    } else if app.page != Page::Calls
+                        && (app.show_backroom || app.show_archived || app.locked_folder)
+                    {
                         if theme::icon_button(
                             ui,
                             Icon::ArrowLeft,
@@ -202,7 +204,11 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
                         .tab_stop(Stop::Back)
                         .clicked()
                         {
-                            app.show_archived = false;
+                            if app.show_backroom {
+                                app.actions.push(Action::ShowBackroom(false));
+                            } else if app.show_archived {
+                                app.actions.push(Action::ShowArchived(false));
+                            }
                             if app.locked_folder {
                                 app.actions.push(Action::CloseLockedFolder);
                             }
@@ -213,6 +219,8 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
                                 app.locale,
                                 if app.locked_folder {
                                     "Locked chats"
+                                } else if app.show_backroom {
+                                    "Backroom"
                                 } else {
                                     "Archived"
                                 },
@@ -340,6 +348,7 @@ fn search_and_filters(app: &mut App, ui: &mut egui::Ui) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HeaderButton {
     NewChat,
+    AddChats,
     NewCall,
     HideList,
 }
@@ -376,7 +385,11 @@ fn list_header_buttons(app: &App, ctx: &egui::Context) -> Vec<HeaderButton> {
     if (calls && app.new_call) || (!calls && app.show_starred) {
         return Vec::new();
     }
-    header_buttons(ctx, calls)
+    let mut buttons = header_buttons(ctx, calls);
+    if !calls && app.show_backroom {
+        buttons[0] = HeaderButton::AddChats;
+    }
+    buttons
 }
 
 /// Draws `buttons` in a right-to-left layout, with the macOS shortcuts in
@@ -398,6 +411,28 @@ fn header_button_row(app: &mut App, ui: &mut egui::Ui, buttons: &[HeaderButton],
                 .clicked()
                 {
                     app.actions.push(Action::ShowDialog(Dialog::NewChat));
+                }
+            }
+            HeaderButton::AddChats => {
+                if ui
+                    .add_enabled_ui(
+                        app.backroom_loaded && app.backroom_pending.is_none(),
+                        |ui| {
+                            theme::icon_button(
+                                ui,
+                                Icon::Plus,
+                                HEADER_ICON,
+                                palette.secondary,
+                                palette.text,
+                                crate::i18n::gettext(app.locale, "Add chats").as_ref(),
+                            )
+                            .tab_stop(Stop::NewChat)
+                        },
+                    )
+                    .inner
+                    .clicked()
+                {
+                    app.actions.push(Action::OpenBackroomPicker);
                 }
             }
             HeaderButton::NewCall => {
@@ -525,7 +560,9 @@ fn macos_header(app: &mut App, ui: &mut egui::Ui) {
                         palette.text,
                         header_buttons_width(ui, &buttons),
                     );
-                } else if app.page != Page::Calls && (app.show_archived || app.locked_folder) {
+                } else if app.page != Page::Calls
+                    && (app.show_backroom || app.show_archived || app.locked_folder)
+                {
                     if theme::icon_button(
                         ui,
                         Icon::ArrowLeft,
@@ -537,7 +574,11 @@ fn macos_header(app: &mut App, ui: &mut egui::Ui) {
                     .tab_stop(Stop::Back)
                     .clicked()
                     {
-                        app.show_archived = false;
+                        if app.show_backroom {
+                            app.actions.push(Action::ShowBackroom(false));
+                        } else if app.show_archived {
+                            app.actions.push(Action::ShowArchived(false));
+                        }
                         if app.locked_folder {
                             app.actions.push(Action::CloseLockedFolder);
                         }
@@ -548,6 +589,8 @@ fn macos_header(app: &mut App, ui: &mut egui::Ui) {
                             app.locale,
                             if app.locked_folder {
                                 "Locked chats"
+                            } else if app.show_backroom {
+                                "Backroom"
                             } else {
                                 "Archived"
                             },
@@ -911,6 +954,29 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     // Taken here so a send seen while the list is hidden cannot move it later.
     let to_top = std::mem::take(&mut app.scroll_chats_to_top);
+    if !app.backroom_loaded {
+        if let Some(error) = app.backroom_error.clone() {
+            widgets::empty_state(
+                ui,
+                &palette,
+                Icon::CircleAlert,
+                "Chat sections unavailable",
+                &error,
+            );
+            if theme::pill_button(ui, &palette, "Retry", false).clicked() {
+                app.actions.push(Action::RetryBackroom);
+            }
+        } else {
+            widgets::empty_state(
+                ui,
+                &palette,
+                Icon::Clock,
+                "Loading chats",
+                "Reading your saved chat sections.",
+            );
+        }
+        return;
+    }
     if app.locked_folder_open() {
         locked_list(app, ui);
         return;
@@ -936,6 +1002,14 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
         let favorites_title;
         let (title, body) = if app.show_archived {
             ("Nothing archived", "Archived chats appear here.")
+        } else if app.show_backroom
+            && app.chat_filter == ChatFilter::All
+            && app.label_filter.is_none()
+        {
+            (
+                "Backroom is empty",
+                "Keep chats here without message notifications. Only in Wassup.",
+            )
         } else if app.chat_filter != ChatFilter::All {
             let title = match app.chat_filter {
                 ChatFilter::Unread => "No unread chats",
@@ -956,17 +1030,44 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
                 "Use New chat to message a contact or yourself.",
             )
         };
-        widgets::empty_state(ui, &palette, Icon::MessageCircle, title, body);
+        widgets::empty_state(
+            ui,
+            &palette,
+            if app.show_backroom {
+                Icon::LogOut
+            } else {
+                Icon::MessageCircle
+            },
+            title,
+            body,
+        );
+        if app.show_backroom {
+            ui.vertical_centered(|ui| {
+                if theme::pill_button(ui, &palette, "Add chats", true).clicked() {
+                    app.actions.push(Action::OpenBackroomPicker);
+                }
+            });
+        }
         return;
     }
     // Rows touch: one clickable surface from top to bottom, no gaps or rules.
     ui.spacing_mut().item_spacing.y = 0.0;
     let row_height = theme::ROW_HEIGHT;
     let total = chats.len();
+    let scroll_salt = if app.show_backroom {
+        "backroom-list"
+    } else {
+        "chat-list"
+    };
+    let offset_id = if app.show_backroom {
+        shared_offset_id().with("backroom")
+    } else {
+        shared_offset_id()
+    };
     let mut scroll_area = egui::ScrollArea::vertical()
-        .id_salt("chat-list")
+        .id_salt(scroll_salt)
         .auto_shrink([false, false]);
-    if to_top && near_top(ui, "chat-list", row_height) {
+    if to_top && near_top(ui, scroll_salt, row_height) {
         scroll_area = scroll_area.vertical_scroll_offset(0.0);
     }
     let target_row = app
@@ -979,17 +1080,13 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
         .ctx()
         .data(|data| data.get_temp::<bool>(slide_copy_id()))
         .is_some();
-    if copy
-        && let Some(offset) = ui
-            .ctx()
-            .data(|data| data.get_temp::<f32>(shared_offset_id()))
-    {
+    if copy && let Some(offset) = ui.ctx().data(|data| data.get_temp::<f32>(offset_id)) {
         scroll_area = scroll_area.vertical_scroll_offset(offset);
     }
     // A disabled list leaves the request and any carried scroll to the list
     // drawn for real.
     if let Some(target_row) = target_row.filter(|_| ui.is_enabled()) {
-        let id = ui.make_persistent_id(egui::IdSalt::new("chat-list"));
+        let id = ui.make_persistent_id(egui::IdSalt::new(scroll_salt));
         let current = egui::scroll_area::State::load(ui.ctx(), id)
             .unwrap_or_default()
             .offset
@@ -1037,7 +1134,7 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
     });
     if !copy {
         ui.ctx()
-            .data_mut(|data| data.insert_temp(shared_offset_id(), output.state.offset.y));
+            .data_mut(|data| data.insert_temp(offset_id, output.state.offset.y));
     }
     app.scroll_route
         .place(crate::app::ScrollPane::Chats, output.inner_rect);
@@ -1189,7 +1286,9 @@ fn results(app: &mut App, ui: &mut egui::Ui) {
     let hits: Vec<Message> = app.search_hits.clone();
     let contacts: Vec<Contact> = app.matching_contacts().into_iter().cloned().collect();
     let needle = crate::util::search_key(app.search.trim());
-    let offer_self = !needle.is_empty()
+    let offer_self = !app.show_backroom
+        && app.me.as_deref().is_none_or(|me| !app.in_backroom(me))
+        && !needle.is_empty()
         && app.offers_self(&needle)
         && !chats
             .iter()
@@ -1883,6 +1982,9 @@ pub fn compact_width(_ctx: &egui::Context) -> f32 {
 /// would show right now, under the same filter, search, archive, and
 /// locked-folder state.
 pub(super) fn compact_list(app: &mut App, ui: &mut egui::Ui) {
+    if !app.backroom_loaded {
+        return;
+    }
     // The copies a narrow window's slide draws show the real column's
     // offset, and leave its requests and carried scroll to it.
     let copy = ui
@@ -1898,28 +2000,34 @@ pub(super) fn compact_list(app: &mut App, ui: &mut egui::Ui) {
     let chats: Vec<Chat> = app.visible_chats().into_iter().cloned().collect();
     // Exactly the height the rail gives it: egui's least scrolled height
     // would reach past the window's bottom in a short one.
+    let scroll_salt = if app.show_backroom {
+        "backroom-rail"
+    } else {
+        "chat-rail"
+    };
+    let offset_id = if app.show_backroom {
+        shared_offset_id().with("backroom-rail")
+    } else {
+        shared_offset_id().with("rail")
+    };
     let mut scroll_area = egui::ScrollArea::vertical()
-        .id_salt("chat-rail")
+        .id_salt(scroll_salt)
         .auto_shrink([false, false])
         .min_scrolled_height(0.0);
-    if to_top && near_top(ui, "chat-rail", COMPACT_CELL) {
+    if to_top && near_top(ui, scroll_salt, COMPACT_CELL) {
         scroll_area = scroll_area.vertical_scroll_offset(0.0);
     }
-    if copy
-        && let Some(offset) = ui
-            .ctx()
-            .data(|data| data.get_temp::<f32>(shared_offset_id().with("rail")))
-    {
+    if copy && let Some(offset) = ui.ctx().data(|data| data.get_temp::<f32>(offset_id)) {
         scroll_area = scroll_area.vertical_scroll_offset(offset);
     }
     // Alt+Up/Down reveals the chat it opens here too.
-    let target_row = app
-        .scroll_chat_into_view
+    let scroll_target = app.scroll_chat_into_view.clone();
+    let target_row = scroll_target
         .as_ref()
         .filter(|_| !copy)
         .and_then(|target| chats.iter().position(|chat| chat.id == *target));
     if let Some(target_row) = target_row {
-        let id = ui.make_persistent_id(egui::IdSalt::new("chat-rail"));
+        let id = ui.make_persistent_id(egui::IdSalt::new(scroll_salt));
         let current = egui::scroll_area::State::load(ui.ctx(), id)
             .unwrap_or_default()
             .offset
@@ -1957,7 +2065,7 @@ pub(super) fn compact_list(app: &mut App, ui: &mut egui::Ui) {
                 app.actions.push(Action::KeepUnread(chat.id.clone()));
             }
             if response.has_focus() {
-                focused = Some(response);
+                focused = Some((response, chat.id.clone()));
             }
         }
         focused
@@ -1965,14 +2073,21 @@ pub(super) fn compact_list(app: &mut App, ui: &mut egui::Ui) {
     // The rail itself scrolls in a short window. The inner scroll area has
     // consumed the avatar's focus target; reveal its viewport in the outer
     // one as well, so a focused avatar cannot stay clipped by the rail.
-    if let Some(mut focused) = output.inner {
+    if let Some((mut focused, chat)) = output.inner {
+        // Finish this keyboard reveal after the outer rail has moved into view.
+        if target_row.is_some()
+            && scroll_target.as_deref() == Some(chat.as_str())
+            && !ui.clip_rect().contains_rect(output.inner_rect)
+        {
+            app.scroll_chat_into_view = Some(chat);
+        }
         focused.rect = output.inner_rect;
         focused.interact_rect = focused.rect.intersect(ui.clip_rect());
         theme::reveal_focus_in(ui, &focused);
     }
     if !copy {
         ui.ctx().data_mut(|data| {
-            data.insert_temp(shared_offset_id().with("rail"), output.state.offset.y);
+            data.insert_temp(offset_id, output.state.offset.y);
         });
         app.scroll_route.place(pane, output.inner_rect);
     }
@@ -2043,6 +2158,16 @@ fn compact_row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response 
     let selected = app.open_chat.as_deref() == Some(chat.id.as_str());
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), COMPACT_CELL), Sense::click());
+    // The outer rail may move after this frame's inner viewport was clipped.
+    if ui.is_enabled()
+        && response.gained_focus()
+        && ui.ctx().data(|data| {
+            data.get_temp::<bool>(theme::keyboard_focus_id())
+                .unwrap_or(false)
+        })
+    {
+        app.scroll_chat_into_view = Some(chat.id.clone());
+    }
     // A short window leaves the rail's avatars little more than one row.
     theme::reveal_focus_in(ui, &response);
     response.widget_info(|| {
@@ -2163,6 +2288,29 @@ fn context_menu(app: &mut App, ui: &mut egui::Ui, chat: &Chat, palette: &Palette
         if widgets::menu_item(ui, palette, Some(Icon::Heart), favorite_label.as_ref()) {
             app.actions
                 .push(Action::SetFavorite(chat.id.clone(), !chat.favorite));
+        }
+    }
+    if !chat.archived && !chat.locked {
+        let backroom = app.in_backroom(&chat.id);
+        let label = crate::i18n::gettext(
+            locale,
+            if backroom {
+                "Move to Chats"
+            } else {
+                "Move to Backroom"
+            },
+        );
+        if widgets::menu_item_enabled(
+            ui,
+            palette,
+            Some(Icon::LogOut),
+            label.as_ref(),
+            app.backroom_loaded && app.backroom_pending.is_none(),
+        ) {
+            app.actions.push(Action::SetBackroom {
+                chats: vec![chat.id.clone()],
+                backroom: !backroom,
+            });
         }
     }
     let archive_label = if chat.archived {
@@ -3130,6 +3278,26 @@ mod tests {
         assert!(
             rect.bottom() <= 400.0 + 0.5,
             "the destination avatar is on screen: {rect:?}"
+        );
+    }
+
+    #[test]
+    fn unavailable_backroom_membership_hides_compact_rows_and_locked_entry() {
+        let (_directory, mut app, ids, ctx) = rail_app(2);
+        app.backroom_loaded = false;
+        app.chats[0].locked = true;
+        app.settings.set_chat_lock_code(Some("secret"));
+        app.search = "secret".into();
+        rail_frame(&mut app, &ctx, vec![]);
+        for id in ids {
+            assert!(
+                ctx.data(|data| data.get_temp::<Rect>(compact_chat_id(&id)))
+                    .is_none()
+            );
+        }
+        assert!(
+            ctx.data(|data| data.get_temp::<Rect>(compact_locked_id()))
+                .is_none()
         );
     }
 

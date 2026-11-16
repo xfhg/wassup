@@ -428,6 +428,7 @@ fn sample_files(app: &App) -> (std::path::PathBuf, std::path::PathBuf) {
 
 /// Loads the sample account and opens its first chat.
 pub fn populate(app: &mut App) {
+    app.backroom_loaded = true;
     app.backend.set_offline(true);
     // With no backend to answer them, the interface's commands are answered
     // here instead.
@@ -2110,6 +2111,24 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
     };
     for part in page.split(',').map(str::trim) {
         match part {
+            "backroom" | "backroom-empty" | "backroom-picker" | "backroom-list" => {
+                app.page = Page::Chats;
+                app.show_backroom = true;
+                app.show_archived = false;
+                app.show_starred = false;
+                app.search.clear();
+                app.backroom_chats = if part == "backroom-empty" {
+                    Default::default()
+                } else {
+                    [SAMPLES[0].id.to_owned(), SAMPLES[1].id.to_owned()].into()
+                };
+                app.open_chat = (part == "backroom").then(|| SAMPLES[0].id.to_owned());
+                if part == "backroom-picker" {
+                    app.dialog = Some(Dialog::Backroom);
+                    app.backroom_picker_selected
+                        .insert(SAMPLES[2].id.to_owned());
+                }
+            }
             "history-date" => history_date_sample(app),
             "chat" | "" => {}
             "blocked" | "blocked-contacts" | "block-confirm" => {
@@ -9919,6 +9938,12 @@ mod tests {
             "disappearing-saving",
             "disappearing-saving-group",
             "disappearing-readonly-group",
+            "backroom",
+            "backroom,light",
+            "backroom,theme=Nord.json",
+            "backroom-empty",
+            "backroom-picker",
+            "backroom-list",
             "deleted",
             "deleted,light",
             "deleted-sender",
@@ -10113,6 +10138,12 @@ mod tests {
             assert!(!app.is_linked());
         }
         for page in [
+            "backroom",
+            "backroom,light",
+            "backroom,theme=Nord.json",
+            "backroom-empty",
+            "backroom-picker",
+            "backroom-list",
             "deleted",
             "deleted,light",
             "deleted-sender",
@@ -23004,6 +23035,7 @@ mod tests {
                 Stop::ChatSearch,
                 Stop::Messages,
                 Stop::Chats,
+                Stop::Backroom,
                 Stop::Calls,
                 Stop::Deleted,
                 Stop::Starred,
@@ -23122,6 +23154,7 @@ mod tests {
                         Stop::ChatSearch,
                         Stop::Messages,
                         Stop::Chats,
+                        Stop::Backroom,
                         Stop::Calls,
                         Stop::Deleted,
                         Stop::Starred,
@@ -26006,6 +26039,81 @@ mod rail_tests {
         }
     }
 
+    #[test]
+    fn backroom_rail_switches_lists_without_exposing_moved_chats() {
+        let (mut app, ctx) = open("backroom-list", false);
+        let drawn = frame_at(&mut app, &ctx, egui::vec2(1180.0, 780.0), Vec::new());
+        assert!(drawn.contains(&"Backroom".to_owned()));
+        assert!(drawn.contains(&"Ada Lovelace".to_owned()));
+        assert!(!drawn.contains(&"Grace Hopper".to_owned()));
+        assert!(
+            stop_rect(&ctx, Stop::Backroom).is_some(),
+            "Backroom is in the keyboard cycle"
+        );
+        let chats = destination_rect(&ctx, Destination::Chats).center();
+        click(&mut app, &ctx, 1180.0, chats);
+        assert!(!app.show_backroom);
+        let drawn = frame_at(&mut app, &ctx, egui::vec2(1180.0, 780.0), Vec::new());
+        assert!(!drawn.contains(&"Ada Lovelace".to_owned()));
+        assert!(drawn.contains(&"Grace Hopper".to_owned()));
+        let backroom = destination_rect(&ctx, Destination::Backroom).center();
+        click(&mut app, &ctx, 1180.0, backroom);
+        assert!(app.show_backroom);
+        assert!(app.open_chat.is_none());
+    }
+
+    #[test]
+    fn backroom_picker_selects_chats_without_opening_or_sending() {
+        let (mut app, ctx) = open("backroom-picker", false);
+        app.backroom_picker_selected.clear();
+        frame(&mut app, &ctx, 1180.0, Vec::new());
+        let row = recorded(&ctx, egui::Id::new(("backroom-picker-chat", SAMPLES[2].id)))
+            .expect("an ordinary chat is available");
+        assert!(
+            recorded(&ctx, egui::Id::new(("backroom-picker-chat", SAMPLES[0].id))).is_none(),
+            "a chat already in Backroom is not offered"
+        );
+        app.backend.take_demo_commands();
+        click(&mut app, &ctx, 1180.0, row.center());
+        assert!(app.backroom_picker_selected.contains(SAMPLES[2].id));
+        assert!(app.open_chat.is_none());
+        assert!(
+            app.backend.take_demo_commands().is_empty(),
+            "selecting a chat stays local"
+        );
+        assert_eq!(
+            recorded(&ctx, egui::Id::new(("backroom-picker-chat", SAMPLES[2].id))),
+            Some(row),
+            "selecting a row must not move the picker under the pointer"
+        );
+        click(&mut app, &ctx, 1180.0, row.center());
+        assert!(!app.backroom_picker_selected.contains(SAMPLES[2].id));
+    }
+
+    #[test]
+    fn backroom_header_controls_fit_at_narrow_boundaries() {
+        for page in [
+            "backroom-list",
+            "backroom-list,light",
+            "backroom-list,theme=Nord.json",
+        ] {
+            let (mut app, ctx) = open(page, true);
+            for width in [420.0, 619.0, 620.0, 700.0, 1180.0] {
+                for _ in 0..3 {
+                    frame(&mut app, &ctx, width, Vec::new());
+                }
+                let header = list_header(&ctx).expect("the list header remains visible");
+                let add = stop_rect(&ctx, Stop::NewChat).expect("Add chats is keyboard accessible");
+                assert!(
+                    header.expand(1.0).contains_rect(add),
+                    "{page} at {width}: {header:?} / {add:?}"
+                );
+                assert!(Destination::Backroom.lit(&app));
+                assert!(!Destination::Chats.lit(&app));
+            }
+        }
+    }
+
     /// Read what the visible sender rows announce, without assuming tree order.
     fn deleted_sender_labels(app: &mut App, ctx: &egui::Context, width: f32) -> Vec<String> {
         ctx.enable_accesskit();
@@ -26625,8 +26733,13 @@ mod rail_tests {
                 header.left() >= rail.right(),
                 "{macos}: the list is beside it"
             );
-            let top = [Destination::Chats, Destination::Calls]
-                .map(|destination| destination_rect(&ctx, destination));
+            let top = [
+                Destination::Chats,
+                Destination::Backroom,
+                Destination::Calls,
+                Destination::Deleted,
+            ]
+            .map(|destination| destination_rect(&ctx, destination));
             let starred = destination_rect(&ctx, Destination::Starred);
             let shown_starred = starred;
             let settings = destination_rect(&ctx, Destination::Settings);
@@ -26635,7 +26748,7 @@ mod rail_tests {
             for rect in top.iter().chain([&starred, &settings, &me]) {
                 assert!(rail.contains_rect(*rect), "{macos}: {rect:?} in {rail:?}");
             }
-            assert!(top[0].bottom() <= top[1].top());
+            assert!(top.windows(2).all(|pair| pair[0].bottom() <= pair[1].top()));
             // Starred heads the bottom group, a plate and a gap above
             // Archived, or Settings when nothing is archived or locked.
             let below = if Destination::Archived.offered(&app) {
@@ -26648,7 +26761,7 @@ mod rail_tests {
                 "{macos}: Starred directly above the next bottom button: {starred:?} {below:?}"
             );
             assert!(
-                starred.top() > top[1].bottom() + 100.0,
+                starred.top() > top[3].bottom() + 100.0,
                 "{macos}: at the foot"
             );
             assert_eq!(starred.size(), egui::vec2(36.0, 36.0));
@@ -26692,7 +26805,17 @@ mod rail_tests {
             assert!(rail.contains_rect(show) && show.top() >= calls.bottom());
             // Nothing the list's toggle leaves in place moves.
             assert_eq!(chats, top[0], "{macos}: Chats stays put");
-            assert_eq!(calls, top[1], "{macos}: Calls stays put");
+            assert_eq!(
+                destination_rect(&ctx, Destination::Backroom),
+                top[1],
+                "{macos}: Backroom stays put"
+            );
+            assert_eq!(calls, top[2], "{macos}: Calls stays put");
+            assert_eq!(
+                destination_rect(&ctx, Destination::Deleted),
+                top[3],
+                "{macos}: Deleted stays put"
+            );
             assert_eq!(starred, shown_starred, "{macos}: Starred stays put");
             assert_eq!(settings, shown_settings, "{macos}: Settings stays put");
             let first = app.visible_chats()[0].id.clone();
@@ -26780,6 +26903,7 @@ mod rail_tests {
                     }
                     let mut expected = vec![
                         Stop::Chats,
+                        Stop::Backroom,
                         Stop::Calls,
                         Stop::Deleted,
                         Stop::Starred,
@@ -26848,6 +26972,59 @@ mod rail_tests {
                     assert_eq!(reached, expected.into_iter().collect());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_new_wheel_gesture_on_the_account_avatar_still_switches_accounts() {
+        for height in [300.0, 780.0] {
+            let (mut app, ctx) = open("accounts-closed,rail", false);
+            let size = egui::vec2(1180.0, height);
+            for _ in 0..3 {
+                frame_at(&mut app, &ctx, size, Vec::new());
+            }
+            let id = focus::control(&ctx, Stop::Profile).unwrap();
+            ctx.memory_mut(|memory| memory.request_focus(rail::destination_id(Destination::Chats)));
+            for _ in 0..16 {
+                frame_at(
+                    &mut app,
+                    &ctx,
+                    size,
+                    vec![egui::Event::Key {
+                        key: egui::Key::Tab,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+                for _ in 0..3 {
+                    frame_at(&mut app, &ctx, size, Vec::new());
+                }
+                if ctx.memory(|memory| memory.focused()) == Some(id) {
+                    break;
+                }
+            }
+            assert_eq!(ctx.memory(|memory| memory.focused()), Some(id));
+            let profile = ctx.read_response(id).unwrap();
+            assert_eq!(profile.interact_rect, profile.rect);
+            let before = app.account().id.clone();
+            frame_at(
+                &mut app,
+                &ctx,
+                size,
+                vec![
+                    egui::Event::PointerMoved(profile.rect.center()),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: egui::vec2(0.0, -1.0),
+                        modifiers: egui::Modifiers::NONE,
+                        phase: egui::TouchPhase::Move,
+                    },
+                ],
+            );
+            frame_at(&mut app, &ctx, size, Vec::new());
+            assert_ne!(app.account().id, before, "at height {height}");
         }
     }
 

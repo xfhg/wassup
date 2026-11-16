@@ -334,6 +334,8 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             actions.push(Action::CloseChat);
         } else if app.locked_folder {
             actions.push(Action::CloseLockedFolder);
+        } else if app.show_backroom {
+            actions.push(Action::ShowBackroom(false));
         }
     }
     if escape {
@@ -1819,6 +1821,25 @@ mod tests {
             |ui| handle(app, ui.ctx()),
         );
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn escape_closes_backroom_chat_before_returning_to_main_chats() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            crate::settings::Settings::default(),
+        )
+        .0;
+        app.page = Page::Chats;
+        app.show_backroom = true;
+        app.open_chat = Some("fixture".into());
+        let ctx = egui::Context::default();
+        escape(&mut app, &ctx);
+        assert_eq!(std::mem::take(&mut app.actions), [Action::CloseChat]);
+        app.open_chat = None;
+        escape(&mut app, &ctx);
+        assert_eq!(app.actions, [Action::ShowBackroom(false)]);
     }
 
     #[test]

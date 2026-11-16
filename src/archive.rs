@@ -11,6 +11,7 @@ use crate::model::{
     Chat, ChatKind, Contact, Content, Delivery, GroupSettings, LastMessage, MediaItem, Message,
 };
 
+mod backroom;
 mod broadcast_lists;
 pub use broadcast_lists::Adopted;
 mod calls;
@@ -1179,6 +1180,7 @@ impl Archive {
         let transaction = self.connection.unchecked_transaction()?;
         let lid_chat = format!("{lid}@lid");
         let phone_chat = format!("{pn}@s.whatsapp.net");
+        let backroom_changed = self.merge_backroom(&lid_chat, &phone_chat)?;
         Self::merge_group_recipient(&transaction, &lid_chat, &phone_chat)?;
         let favorite = Self::move_favorite(&transaction, &lid_chat, &phone_chat)?;
         self.connection.execute(
@@ -1363,7 +1365,7 @@ impl Archive {
         self.purge_chat_rows(&lid_chat)?;
         transaction.execute("DELETE FROM chats WHERE id = ?1", params![lid_chat])?;
         transaction.commit()?;
-        Ok(changed > 0 || favorite || removed > 0 || had_lid_chat)
+        Ok(changed > 0 || favorite || removed > 0 || had_lid_chat || backroom_changed)
     }
 
     /// Both copies of each message that merging `from` into `to` meets and
@@ -2889,8 +2891,11 @@ impl Archive {
 
     pub(crate) fn reset_capture_identity_durable(&self) -> Result<()> {
         self.with_durable_write(|| {
-            self.connection
-                .execute("DELETE FROM meta WHERE key = ?1", [CAPTURE_ACCOUNT_KEY])?;
+            // A failed later cleanup must not carry local placement into the next account.
+            self.connection.execute(
+                "DELETE FROM meta WHERE key IN (?1, ?2)",
+                [CAPTURE_ACCOUNT_KEY, backroom::KEY],
+            )?;
             Ok(())
         })
     }
@@ -2980,15 +2985,18 @@ pub(crate) mod tests {
             );
             let chat = "1@s.whatsapp.net";
             archive.ensure_chat(chat, "Fixture").unwrap();
+            archive.set_backroom(&[chat.into()], true).unwrap();
             archive
                 .insert_message(&message(chat, "kept", 100, true), None)
                 .unwrap();
             set_message_deletion_failure(&archive, true);
             assert!(archive.clear().is_err());
             assert!(archive.meta(super::CAPTURE_ACCOUNT_KEY).unwrap().is_none());
+            assert!(archive.backroom().unwrap().is_empty());
         }
         let archive = Archive::open_with_key(&path, &key).unwrap();
         assert!(archive.meta(super::CAPTURE_ACCOUNT_KEY).unwrap().is_none());
+        assert!(archive.backroom().unwrap().is_empty());
     }
 
     #[test]
@@ -2998,6 +3006,9 @@ pub(crate) mod tests {
             .set_meta(super::CAPTURE_ACCOUNT_KEY, "old-id")
             .unwrap();
         archive.ensure_chat("1@s.whatsapp.net", "Fixture").unwrap();
+        archive
+            .set_backroom(&["1@s.whatsapp.net".into()], true)
+            .unwrap();
         archive
             .connection
             .execute_batch(
@@ -3022,6 +3033,7 @@ pub(crate) mod tests {
             Some("old-id")
         );
         assert!(archive.chat("1@s.whatsapp.net").unwrap().is_some());
+        assert!(archive.backroom().unwrap().contains("1@s.whatsapp.net"));
         let after: (i64, i64) = (
             archive
                 .connection

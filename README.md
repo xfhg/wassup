@@ -11,6 +11,8 @@ messages.
   visible revisions. Export a chat's deletions and context from its header.
 - **Encrypted archive:** messages, revisions, and attachments in `~/Wassup`,
   unlocked automatically through macOS Keychain.
+- **Backroom:** move chats out of the main list and silence their message alerts
+  in Wassup. Calls stay unchanged; placement is encrypted and does not sync.
 
 ## Limits
 

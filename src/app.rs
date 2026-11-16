@@ -61,6 +61,8 @@ pub struct CallTexture {
 /// A pane that scrolls on its own, which a scroll gesture stays with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScrollPane {
+    /// The navigation destinations when the window is too short for the rail.
+    NavRail,
     /// The chat list, or the rail's avatars while the list is hidden.
     Chats,
     /// The open chat's messages.
@@ -1976,6 +1978,11 @@ impl App {
         // Chats belong to the account that owns them; another account's chat
         // cannot be restored into this one.
         self.nav_history.clear();
+        if self.backroom_loaded
+            && let Some(error) = self.backroom_error.take()
+        {
+            self.toast_error(error);
+        }
     }
 
     /// Drops App-owned pointers into the previous account's chats and media.
@@ -2517,7 +2524,11 @@ impl App {
 
     /// Sends a desktop notification for an unseen incoming message.
     fn maybe_notify(&mut self, chat_id: &str, message: &Message) {
-        if !self.account().settings.notifications || self.power.conditions().display_off {
+        if !self.backroom_loaded
+            || self.in_backroom(chat_id)
+            || !self.account().settings.notifications
+            || self.power.conditions().display_off
+        {
             return;
         }
         let Some(chat) = self.chat(chat_id) else {
@@ -2904,6 +2915,7 @@ impl App {
         self.open_chat
             .as_deref()
             .and_then(|id| self.chat(id))
+            .filter(|_| self.backroom_loaded)
             .filter(|chat| !chat.locked || self.locked_folder_open())
     }
 
@@ -2925,7 +2937,11 @@ impl App {
         self.chats
             .iter()
             .filter(|chat| {
-                !chat.archived && !chat.locked && chat.unread > 0 && self.chat_wears(chat, id)
+                !chat.archived
+                    && !chat.locked
+                    && chat.unread > 0
+                    && self.chat_wears(chat, id)
+                    && self.chat_in_list_section(chat)
             })
             .count()
     }
@@ -3408,6 +3424,7 @@ impl App {
         let mut chats: Vec<&Chat> = self
             .chats
             .iter()
+            .filter(|chat| self.chat_in_list_section(chat))
             .filter(|chat| chat.locked == locked)
             .filter(|chat| locked || chat.archived == self.show_archived || !needle.is_empty())
             // Searching still finds people never written to, and one being
@@ -3474,6 +3491,9 @@ impl App {
 
     /// Matching individual contacts without an existing chat, sorted by name.
     pub fn matching_contacts(&self) -> Vec<&Contact> {
+        if self.show_backroom || !self.backroom_loaded {
+            return Vec::new();
+        }
         let needle = crate::util::search_key(self.search.trim());
         if needle.is_empty() {
             return Vec::new();
@@ -3488,6 +3508,7 @@ impl App {
             // Looking each contact up among the chats one by one made every
             // keystroke cost contacts × chats.
             .filter(|contact| !talked_to.contains(contact.id.as_str()))
+            .filter(|contact| !self.in_backroom(&contact.id))
             .filter(|contact| {
                 contact
                     .display_name()
@@ -3509,7 +3530,9 @@ impl App {
     pub fn archived_unread(&self) -> usize {
         self.chats
             .iter()
-            .filter(|chat| chat.archived && !chat.locked && chat.unread > 0)
+            .filter(|chat| {
+                chat.archived && !chat.locked && chat.unread > 0 && !self.in_backroom(&chat.id)
+            })
             .count()
     }
 
@@ -3525,7 +3548,11 @@ impl App {
         self.chats
             .iter()
             .filter(|chat| {
-                !chat.archived && !chat.locked && chat.looks_unread() && filter.matches(chat)
+                !chat.archived
+                    && !chat.locked
+                    && chat.looks_unread()
+                    && filter.matches(chat)
+                    && self.chat_in_list_section(chat)
             })
             .count()
     }
@@ -4013,6 +4040,15 @@ impl App {
                     }
                 }
                 self.chats = chats;
+                if self.show_backroom
+                    && self
+                        .open_chat
+                        .as_deref()
+                        .and_then(|id| self.chat(id))
+                        .is_some_and(|chat| chat.archived || chat.locked)
+                {
+                    self.close_section_chat();
+                }
                 if live {
                     self.info_members = None;
                     self.drop_locked_panel();
@@ -4187,16 +4223,43 @@ impl App {
                     self.chat_search_selected = None;
                 }
             }
-            Event::SearchHits { query, messages } => {
-                if query == self.search.trim() {
+            Event::SearchHits {
+                query,
+                messages,
+                backroom,
+                archived,
+                request,
+            } => {
+                if query == self.search.trim()
+                    && backroom == self.show_backroom
+                    && archived == self.show_archived
+                    && request == self.search_request
+                    && self.backroom_loaded
+                {
                     // Locked chats' messages stay out of plain search.
                     self.search_hits = messages
                         .into_iter()
-                        .filter(|message| self.chat(&message.chat).is_none_or(|chat| !chat.locked))
+                        .filter(|message| archived || self.in_backroom(&message.chat) == backroom)
+                        .filter(|message| {
+                            self.chat(&message.chat).is_some_and(|chat| {
+                                !chat.locked
+                                    && (!backroom || !chat.archived)
+                                    && (!archived || chat.archived)
+                            })
+                        })
                         .collect();
                 }
             }
             Event::Incoming { chat, message } => self.maybe_notify(&chat, &message),
+            Event::Backroom { chats } => self.apply_backroom(chats, false),
+            Event::BackroomChanged { request, result } => self.backroom_changed(request, result),
+            Event::BackroomUnavailable(error) => {
+                self.backroom_loaded = false;
+                self.backroom_error = Some(error);
+                self.search.clear();
+                self.invalidate_list_search();
+                self.close_section_chat();
+            }
             Event::Picked {
                 chat,
                 paths,
@@ -5290,6 +5353,13 @@ impl App {
                 self.deleted_paged = false;
                 self.deleted_refresh_due = None;
                 self.show_starred = false;
+                self.show_backroom = false;
+                self.backroom_chats.clear();
+                self.backroom_loaded = false;
+                self.backroom_pending = None;
+                self.backroom_picker_selected.clear();
+                self.backroom_error = None;
+                self.invalidate_list_search();
                 self.stars.clear();
                 self.pins.clear();
                 self.chat_pins.clear();
@@ -5452,6 +5522,10 @@ impl App {
     }
 
     fn enter_locked_folder(&mut self) {
+        if self.show_backroom {
+            self.close_section_chat();
+            self.show_backroom = false;
+        }
         self.chat_lock_session = self.settings.chat_lock_code_hash.clone();
         self.locked_folder = true;
         self.search.clear();
@@ -5731,7 +5805,7 @@ impl App {
 
     /// Whether a name finds `needle` as the whole text or word by word (see
     /// `util::search_matches`), sharing `text_matches`' cache.
-    fn name_matches(&self, name: &str, needle: &str) -> bool {
+    pub(crate) fn name_matches(&self, name: &str, needle: &str) -> bool {
         self.cached_key(name, |key| crate::util::search_matches(key, needle))
     }
 
@@ -5748,11 +5822,23 @@ impl App {
     /// Asks the archive to be scanned for the chat list's search text.
     fn request_search(&mut self) {
         self.search_due = None;
+        if !self.backroom_loaded {
+            return;
+        }
         let query = self.search.trim().to_owned();
         if query.is_empty() || self.locked_folder_open() || self.secret_code_matched() {
             return;
         }
-        self.backend.send(Command::SearchMessages { query });
+        self.search_request = self.search_request.wrapping_add(1);
+        let request = self.search_request;
+        let backroom = self.show_backroom;
+        let archived = self.show_archived;
+        self.backend.send(Command::SearchMessages {
+            query,
+            backroom,
+            archived,
+            request,
+        });
     }
 
     /// Asks for the open chat's matches, for the query and day in force.
@@ -6300,13 +6386,14 @@ impl App {
     fn record_location(&mut self) {
         if self
             .nav_history
-            .is_current(&self.page, self.open_chat.as_deref())
+            .is_current(&self.page, self.open_chat.as_deref(), self.show_backroom)
         {
             return;
         }
         self.nav_history.visit(Location {
             page: self.page.clone(),
             chat: self.open_chat.clone(),
+            backroom: self.show_backroom,
         });
     }
 
@@ -6338,6 +6425,15 @@ impl App {
     /// draft is saved and a locked chat stays shut. Reports whether the window
     /// could show it; a place naming a chat it cannot open is forgotten.
     fn show_location(&mut self, location: Location, ctx: &egui::Context) -> bool {
+        if location.page == Page::Chats {
+            let backroom = location
+                .chat
+                .as_deref()
+                .map_or(location.backroom, |id| self.in_backroom(id));
+            if backroom != self.show_backroom {
+                self.show_backroom(backroom);
+            }
+        }
         let wanted = location.chat.clone();
         // The chat first: opening one lands on the chat list, and the page
         // below puts the reader back on the page the place recorded.
@@ -6373,6 +6469,9 @@ impl App {
 
     /// Opens an eligible chat, parking the previous draft and restoring this chat's composer.
     fn open_chat(&mut self, id: ChatId) {
+        if !self.backroom_loaded {
+            return;
+        }
         // Notifications and stale actions must not open a locked chat from
         // outside the authenticated folder.
         if self.chat(&id).is_some_and(|chat| chat.locked) && !self.locked_folder_open() {
@@ -6463,6 +6562,26 @@ impl App {
         // gives way to the chat list.
         if self.page != Page::Calls {
             self.page = Page::Chats;
+            let backroom = self.in_backroom(&id)
+                && self
+                    .chat(&id)
+                    .is_none_or(|chat| !chat.locked && !chat.archived);
+            if self.show_backroom != backroom {
+                self.search.clear();
+                self.invalidate_list_search();
+            }
+            self.show_backroom = backroom;
+            if backroom {
+                self.show_archived = false;
+                self.show_starred = false;
+            } else if self.in_backroom(&id)
+                && self
+                    .chat(&id)
+                    .is_some_and(|chat| chat.archived && !chat.locked)
+            {
+                self.show_archived = true;
+                self.show_starred = false;
+            }
         }
         self.scroll_to_bottom = true;
         self.at_bottom = true;
@@ -7610,6 +7729,17 @@ impl App {
             }
             Action::Open(page) => {
                 let opens_chats = page == Page::Chats;
+                if opens_chats
+                    && self.page != Page::Chats
+                    && !self.show_archived
+                    && !self.locked_folder
+                    && self
+                        .open_chat
+                        .as_ref()
+                        .is_some_and(|id| self.in_backroom(id) != self.show_backroom)
+                {
+                    self.close_section_chat();
+                }
                 if page == Page::Deleted {
                     if self.page != Page::Deleted {
                         self.deleted_show_thread = false;
@@ -7751,6 +7881,9 @@ impl App {
                 name,
                 dismiss_dialog,
             } => {
+                if !self.backroom_loaded {
+                    return;
+                }
                 if self.chat(&id).is_none() {
                     self.chats.push(Chat::new(id.clone(), name.clone()));
                     self.backend.send(Command::EnsureChat {
@@ -9529,6 +9662,18 @@ impl App {
                 }
             }
             Action::ShowArchived(show) => {
+                if self.show_archived != show {
+                    self.invalidate_list_search();
+                    if !self.search.trim().is_empty() {
+                        self.search_due = Some(Instant::now());
+                    }
+                }
+                if self.show_backroom {
+                    self.close_section_chat();
+                    self.show_backroom = false;
+                    self.search.clear();
+                    self.invalidate_list_search();
+                }
                 if self.locked_folder {
                     self.close_locked_folder();
                     self.search.clear();
@@ -9537,7 +9682,41 @@ impl App {
                 self.show_archived = show;
                 self.unread_kept.clear();
             }
+            Action::ShowBackroom(show) => self.show_backroom(show),
+            Action::SetBackroom { chats, backroom } => self.set_backroom(chats, backroom),
+            Action::OpenBackroomPicker => {
+                if self.backroom_loaded && self.backroom_pending.is_none() {
+                    self.backroom_picker_search.clear();
+                    self.backroom_picker_selected.clear();
+                    self.dialog = Some(Dialog::Backroom);
+                }
+            }
+            Action::ToggleBackroomChat(chat) => {
+                if self.backroom_pending.is_none()
+                    && self
+                        .backroom_candidates()
+                        .iter()
+                        .any(|candidate| candidate.id == chat)
+                    && !self.backroom_picker_selected.remove(&chat)
+                {
+                    self.backroom_picker_selected.insert(chat);
+                }
+            }
+            Action::MoveBackroomSelection => {
+                let chats = self.backroom_picker_selected.iter().cloned().collect();
+                self.set_backroom(chats, true);
+            }
+            Action::RetryBackroom => {
+                self.backroom_error = None;
+                self.backend.send(Command::LoadChats);
+            }
             Action::ToggleStarred => {
+                if self.show_backroom {
+                    self.close_section_chat();
+                    self.show_backroom = false;
+                    self.search.clear();
+                    self.invalidate_list_search();
+                }
                 // The rail, the list header's Back and Escape all land here. The
                 // sidebar has to be open for the list to be visible.
                 self.sidebar_visible = true;
@@ -9767,6 +9946,7 @@ impl App {
                 }
             }
             Action::Search(text) => {
+                self.search_request = self.search_request.wrapping_add(1);
                 self.search = text;
                 self.search_selected = None;
                 // The names and previews compared for the last text are not
@@ -12672,6 +12852,9 @@ fn notification_eligible(chat: &Chat, now: i64, message_at: i64) -> bool {
     now - message_at <= 60
 }
 
+mod backroom;
+#[cfg(test)]
+mod backroom_tests;
 mod calls;
 mod deleted;
 pub use calls::CallPerson;
@@ -24494,7 +24677,7 @@ mod tests {
         app.tick(&ctx);
         let queries: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok())
             .filter_map(|command| match command {
-                Command::SearchMessages { query } => Some(query),
+                Command::SearchMessages { query, .. } => Some(query),
                 _ => None,
             })
             .collect();
@@ -24520,6 +24703,9 @@ mod tests {
         events_for(
             &mut app,
             Event::SearchHits {
+                archived: false,
+                request: 0,
+                backroom: false,
                 query: "a".into(),
                 messages: Vec::new(),
             },
@@ -24533,7 +24719,7 @@ mod tests {
         app.tick(&ctx);
         let queries: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok())
             .filter_map(|command| match command {
-                Command::SearchMessages { query } => Some(query),
+                Command::SearchMessages { query, .. } => Some(query),
                 _ => None,
             })
             .collect();

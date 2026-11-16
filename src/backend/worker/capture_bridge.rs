@@ -9,6 +9,7 @@ impl Worker {
             self.deleted_context.cancel();
             self.emit(Event::DeletedUnavailable);
             self.capture = None;
+            self.backroom_ready = false;
             if self.archive.reset_capture_identity_durable().is_err() {
                 self.emit(Event::CaptureStatus(CaptureStatus {
                     paused: true,
@@ -24,6 +25,7 @@ impl Worker {
                 ));
                 return false;
             }
+            self.load_backroom();
         }
         self.prepare_capture().await
     }
@@ -162,6 +164,40 @@ pub(super) fn action_event(
 mod tests {
     use super::super::receipt_tests::{own_message, worker};
     use super::*;
+
+    #[tokio::test]
+    async fn backroom_state_tracks_device_reset_and_keeps_linked_reconnects() {
+        let (mut worker, events, _, _) = worker();
+        let id = "15550001@s.whatsapp.net";
+        worker.archive.ensure_chat(id, "Fixture").unwrap();
+        worker.archive.set_backroom(&[id.into()], true).unwrap();
+        assert!(worker.prepare_capture_for_device(true).await);
+        assert!(worker.archive.backroom().unwrap().contains(id));
+        events.try_iter().for_each(drop);
+
+        worker.archive.execute_for_tests("CREATE TRIGGER fail_backroom_reset BEFORE DELETE ON meta WHEN OLD.key = 'wassup_backroom_v1' BEGIN SELECT RAISE(ABORT, 'fixture'); END;");
+        assert!(!worker.prepare_capture_for_device(false).await);
+        assert!(!worker.backroom_ready);
+        assert!(worker.archive.backroom().unwrap().contains(id));
+        assert!(
+            events
+                .try_iter()
+                .all(|event| !matches!(event, Event::Backroom { .. }))
+        );
+
+        worker
+            .archive
+            .execute_for_tests("DROP TRIGGER fail_backroom_reset");
+        assert!(worker.prepare_capture_for_device(false).await);
+        assert!(worker.backroom_ready);
+        assert!(worker.archive.backroom().unwrap().is_empty());
+        assert!(
+            events
+                .try_iter()
+                .any(|event| matches!(event, Event::Backroom { chats } if chats.is_empty()))
+        );
+        worker.stop_bot().await;
+    }
 
     #[tokio::test]
     async fn capture_reset_and_reconnect_keep_the_explicit_fixture_root() {

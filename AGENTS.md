@@ -109,8 +109,8 @@ protocol. These notes are for coding agents and new contributors.
   Views draw the active account through `App`'s `Deref` to `Account`.
   A navigation rail (`src/ui/rail.rs`) runs down the left of the chat list
   on every platform, 52 points wide and a shade darker than the list:
-  Chats and Calls at the top, the one on screen lit (Calls and Starred
-  are left through Chats or Escape, never toggled); Starred, Archived and
+  Chats, Backroom, Calls and Deleted at the top, the one on screen lit (Calls
+  and Starred are left through Chats or Escape, never toggled); Starred, Archived and
   Locked (while there are such chats; they open in the list column),
   Settings and our own avatar at the bottom. While the list is hidden the
   chats' avatars fill it between the two (`chats::compact_list`); beside the
@@ -118,7 +118,11 @@ protocol. These notes are for coding agents and new contributors.
   past it over the header beside it, which leaves `rail::lights_overhang`
   free; a narrow window hides the rail with the list. The Calls tab keeps
   the open chat beside its history (`App::chat_view`), and a picked call row
-  opens its chat there. Our avatar opens the account switcher
+  opens its chat there. Backroom reuses the chat view with local, per-account
+  membership in the encrypted archive's metadata. Its chats stay out of main
+  list search and global unread totals; message alerts are suppressed, while
+  calls keep their usual behavior. Moves do not sync archive, lock or mute
+  state to WhatsApp. Our avatar opens the account switcher
   (`src/ui/accounts.rs`): only the accounts (picture, name or number, unread
   chats, a check on the one on screen) and Add account. A dot on the avatar
   means another account has unread chats. Events from an account that is not on screen are

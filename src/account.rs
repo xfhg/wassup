@@ -89,6 +89,7 @@ pub struct Account {
     pub search: String,
     pub search_selected: Option<ChatId>,
     pub search_hits: Vec<Message>,
+    pub(crate) search_request: u64,
     /// When the text last typed into the chat list's search is scanned for.
     /// Waiting out the typing makes a word cost one scan, not one per letter.
     pub search_due: Option<Instant>,
@@ -138,6 +139,14 @@ pub struct Account {
     pub(crate) new_group_request: Option<u64>,
     pub pair_phone: String,
     pub show_archived: bool,
+    pub show_backroom: bool,
+    pub backroom_chats: HashSet<ChatId>,
+    pub backroom_loaded: bool,
+    pub backroom_error: Option<String>,
+    pub backroom_pending: Option<u64>,
+    pub(crate) backroom_sequence: u64,
+    pub backroom_picker_search: String,
+    pub backroom_picker_selected: HashSet<ChatId>,
     pub chat_filter: ChatFilter,
     /// The chip the Calls page's history shows.
     pub call_filter: crate::model::CallFilter,
@@ -259,6 +268,7 @@ impl Account {
             search: String::new(),
             search_selected: None,
             search_hits: Vec::new(),
+            search_request: 0,
             search_due: None,
             search_keys: RefCell::new(HashMap::new()),
             typing: HashMap::new(),
@@ -295,6 +305,14 @@ impl Account {
             new_group_request: None,
             pair_phone: String::new(),
             show_archived: false,
+            show_backroom: false,
+            backroom_chats: HashSet::new(),
+            backroom_loaded: false,
+            backroom_error: None,
+            backroom_pending: None,
+            backroom_sequence: 0,
+            backroom_picker_search: String::new(),
+            backroom_picker_selected: HashSet::new(),
             chat_filter,
             call_filter,
             labels: Vec::new(),
@@ -355,7 +373,9 @@ impl Account {
         let dirs = app_dirs.account(&id);
         dirs.ensure()?;
         let (backend, events) = Backend::detached();
-        Ok((Self::new(id, dirs, settings, backend), events))
+        let mut account = Self::new(id, dirs, settings, backend);
+        account.backroom_loaded = true;
+        Ok((account, events))
     }
 
     /// Whether the device has linked data, including while offline.
@@ -369,12 +389,19 @@ impl Account {
     /// The taskbar count: unarchived, unmuted, unlocked chats that look
     /// unread. WhatsApp counts chats here, not the messages inside them.
     pub fn unread_chat_count(&self) -> u32 {
+        if !self.backroom_loaded {
+            return 0;
+        }
         let now = crate::util::now();
         let chats = self
             .chats
             .iter()
             .filter(|chat| {
-                !chat.archived && !chat.locked && !chat.muted(now) && chat.looks_unread()
+                !chat.archived
+                    && !chat.locked
+                    && !chat.muted(now)
+                    && chat.looks_unread()
+                    && !self.backroom_chats.contains(&chat.id)
             })
             .count();
         u32::try_from(chats).unwrap_or(u32::MAX)

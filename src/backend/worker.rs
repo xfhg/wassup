@@ -813,7 +813,7 @@ fn sticker_hash(sha256: Option<&[u8]>, enc_sha256: Option<&[u8]>) -> Option<Stri
 struct BehindASearch {
     /// The newest search typed while the scan ran, dropped when the queue
     /// ends the worker.
-    pending: Option<String>,
+    pending: Option<Command>,
     /// The other commands, in the order they arrived.
     run: Vec<Command>,
     /// A shutdown is waiting behind them.
@@ -836,7 +836,7 @@ fn behind_a_search(queued: Vec<Command>) -> BehindASearch {
     };
     for command in queued {
         match command {
-            Command::SearchMessages { query } => sorted.pending = Some(query),
+            command @ Command::SearchMessages { .. } => sorted.pending = Some(command),
             Command::Shutdown => {
                 sorted.shutdown = true;
                 break;
@@ -970,6 +970,7 @@ pub async fn run(
                 .set_meta(star_recovery::STARS_RECOVERED, "complete")
                 .is_ok());
     let mut worker = Worker {
+        backroom_ready: false,
         privacy_ready: privacy_confirmed,
         privacy_confirmed,
         privacy_write_failed: false,
@@ -1127,7 +1128,7 @@ pub async fn run(
             command = inbox.recv() => {
                 match command {
                     Some(Command::Shutdown) | None => break,
-                    Some(Command::SearchMessages { query }) => {
+                    Some(command @ Command::SearchMessages { .. }) => {
                         // Scanning the archive takes seconds, and everything
                         // else the worker does waits behind it: keep only the
                         // newest query the reader typed, so one scan replaces
@@ -1135,7 +1136,7 @@ pub async fn run(
                         // in the order they arrived, and the inbox is read
                         // again afterwards, since a retained command can wait
                         // on the network while the reader types.
-                        let mut queued = vec![Command::SearchMessages { query }];
+                        let mut queued = vec![command];
                         let mut pending = None;
                         let mut removed = false;
                         loop {
@@ -1165,8 +1166,8 @@ pub async fn run(
                                 break 'commands;
                             }
                         }
-                        if let Some(query) = pending {
-                            worker.handle_command(Command::SearchMessages { query }).await;
+                        if let Some(command) = pending {
+                            worker.handle_command(command).await;
                         }
                     }
                     Some(command) => worker.handle_command(command).await,
@@ -1439,6 +1440,8 @@ enum AwaitingAck {
 }
 
 struct Worker {
+    /// Chat placement must be known before chat lists or message alerts can appear.
+    backroom_ready: bool,
     /// Private content may reach the UI.
     privacy_ready: bool,
     /// Phone lock state is known to be mirrored in the archive.
@@ -1966,6 +1969,18 @@ impl Worker {
     }
 
     fn emit(&self, mut event: Event) {
+        if !self.backroom_ready
+            && matches!(
+                event,
+                Event::Chats(_)
+                    | Event::ChatUpdated(_)
+                    | Event::Incoming { .. }
+                    | Event::SearchHits { .. }
+                    | Event::BlocklistMapped { .. }
+            )
+        {
+            return;
+        }
         if let Event::Syncing(syncing) = &mut event {
             *syncing |= !self.privacy_ready;
         }
@@ -2255,7 +2270,27 @@ impl Worker {
         self.emit_chats_mapped(None);
     }
 
+    fn load_backroom(&mut self) -> bool {
+        match self.archive.backroom() {
+            Ok(chats) => {
+                self.backroom_ready = true;
+                self.emit(Event::Backroom { chats });
+                true
+            }
+            Err(_) => {
+                self.backroom_ready = false;
+                self.emit(Event::BackroomUnavailable(
+                    "Could not load Backroom. Retry to restore the chat lists.".to_owned(),
+                ));
+                false
+            }
+        }
+    }
+
     fn emit_chats_mapped(&mut self, mapping: Option<(ChatId, ChatId)>) {
+        if (mapping.is_some() || !self.backroom_ready) && !self.load_backroom() {
+            return;
+        }
         self.recheck_capture_export();
         match self.archive.chats() {
             Ok(mut chats) => {
@@ -2545,6 +2580,7 @@ impl Worker {
     }
 
     fn load_state(&mut self) {
+        self.load_backroom();
         self.me_pn = self.archive.meta("me_pn").ok().flatten();
         self.me_lid = self.archive.meta("me_lid").ok().flatten();
         self.me_name = self.archive.meta("me_name").ok().flatten();
@@ -4747,6 +4783,7 @@ impl Worker {
         self.sticker_arrivals = 0;
         self.stop_bot().await;
         self.capture = None;
+        self.backroom_ready = false;
         let capture_identity_reset = self.archive.reset_capture_identity_durable().is_ok();
         if capture_identity_reset && let Err(error) = self.archive.clear() {
             log::warn!("could not clear the archive: {error}");
@@ -7304,6 +7341,31 @@ impl Worker {
             return;
         }
         match command {
+            Command::LoadChats => {
+                if self.load_backroom() {
+                    self.emit_chats();
+                }
+            }
+            Command::SetBackroom {
+                request,
+                chats,
+                backroom,
+            } => {
+                let chats: Vec<_> = chats.iter().map(|id| self.canonical_str(id)).collect();
+                let result = self.archive.set_backroom(&chats, backroom).map_err(|_| {
+                    "Could not confirm Backroom changes. Retry to reload the chat lists.".to_owned()
+                });
+                let uncertain = result.is_err();
+                self.emit(Event::BackroomChanged { request, result });
+                if uncertain {
+                    // A commit may have succeeded before restoring SQLite's write policy failed.
+                    self.backroom_ready = false;
+                    self.emit(Event::BackroomUnavailable(
+                        "Could not confirm chat placement. Retry to reload the chat lists."
+                            .to_owned(),
+                    ));
+                }
+            }
             Command::FetchBlocklist => self.fetch_blocklist(),
             Command::SetBlocked { chat, blocked } => self.set_blocked(chat, blocked),
             Command::BlocklistFetched { generation, result } => {
@@ -7522,7 +7584,12 @@ impl Worker {
                 self.prefetch.configure(on, focused);
             }
             Command::LoadUntil { chat, id, before } => self.load_until(chat, id, before),
-            Command::SearchMessages { query } => self.search_messages(query),
+            Command::SearchMessages {
+                query,
+                backroom,
+                archived,
+                request,
+            } => self.search_messages(query, backroom, archived, request),
             Command::SearchChatMessages {
                 chat,
                 query,
@@ -11076,13 +11143,22 @@ impl Worker {
     }
 
     /// Loads archived messages needed to scroll to a quote.
-    fn search_messages(&mut self, query: String) {
-        match self.archive.search_messages(&query, 50) {
+    fn search_messages(&mut self, query: String, backroom: bool, archived: bool, request: u64) {
+        match self
+            .archive
+            .search_messages_in_section(&query, 50, backroom, archived)
+        {
             Ok(mut messages) => {
                 for message in &mut messages {
                     self.polish(message);
                 }
-                self.emit(Event::SearchHits { query, messages });
+                self.emit(Event::SearchHits {
+                    query,
+                    backroom,
+                    archived,
+                    request,
+                    messages,
+                });
             }
             Err(error) => self.emit(Event::Error(format!("Could not search: {error}"))),
         }
@@ -14965,8 +15041,18 @@ mod tests {
     #[test]
     fn a_shutdown_behind_a_search_keeps_the_commands_queued_before_it() {
         let behind = behind_a_search(vec![
-            Command::SearchMessages { query: "a".into() },
-            Command::SearchMessages { query: "ab".into() },
+            Command::SearchMessages {
+                query: "a".into(),
+                backroom: false,
+                archived: false,
+                request: 1,
+            },
+            Command::SearchMessages {
+                query: "ab".into(),
+                backroom: true,
+                archived: true,
+                request: 2,
+            },
             Command::SaveDraft {
                 chat: "1@s.whatsapp.net".into(),
                 text: "unsent".into(),
@@ -14990,7 +15076,12 @@ mod tests {
     #[test]
     fn a_search_behind_an_account_removal_is_dropped() {
         let behind = behind_a_search(vec![
-            Command::SearchMessages { query: "a".into() },
+            Command::SearchMessages {
+                query: "a".into(),
+                backroom: false,
+                archived: false,
+                request: 1,
+            },
             Command::RemoveAccount,
         ]);
         assert!(behind.removed, "the removal is reported");
@@ -15006,11 +15097,141 @@ mod tests {
     #[test]
     fn a_queue_that_does_not_end_the_worker_keeps_the_newest_search() {
         let behind = behind_a_search(vec![
-            Command::SearchMessages { query: "a".into() },
-            Command::SearchMessages { query: "ab".into() },
+            Command::SearchMessages {
+                query: "a".into(),
+                backroom: false,
+                archived: false,
+                request: 1,
+            },
+            Command::SearchMessages {
+                query: "ab".into(),
+                backroom: true,
+                archived: true,
+                request: 2,
+            },
         ]);
-        assert_eq!(behind.pending.as_deref(), Some("ab"));
+        assert!(
+            matches!(behind.pending, Some(Command::SearchMessages { query, backroom: true, archived: true, request: 2 }) if query == "ab")
+        );
         assert!(behind.run.is_empty(), "{:?}", behind.run);
+    }
+
+    #[tokio::test]
+    async fn backroom_moves_offline_and_replies_before_later_chat_snapshots() {
+        let (mut worker, events, _, _) = super::receipt_tests::worker();
+        let id = "15550001@s.whatsapp.net";
+        worker
+            .archive
+            .upsert_chat(&Chat::new(id.into(), "Fixture".into()))
+            .unwrap();
+        assert!(worker.client.is_none());
+        worker
+            .handle_command(Command::SetBackroom {
+                request: 4,
+                chats: vec![id.into()],
+                backroom: true,
+            })
+            .await;
+        assert!(
+            matches!(events.try_recv().unwrap(), Event::BackroomChanged { request: 4, result: Ok(chats) } if chats.contains(id))
+        );
+        assert!(events.try_recv().is_err());
+        worker.handle_command(Command::LoadChats).await;
+        assert!(
+            matches!(events.try_recv().unwrap(), Event::Backroom { chats } if chats.contains(id))
+        );
+        assert!(matches!(events.try_recv().unwrap(), Event::Chats(_)));
+    }
+
+    #[tokio::test]
+    async fn unknown_backroom_withholds_chat_publication_and_message_alerts_until_retry() {
+        let (mut worker, events, _, _) = super::receipt_tests::worker();
+        let id = "15550001@s.whatsapp.net";
+        let chat = Chat::new(id.into(), "Fixture".into());
+        worker.archive.upsert_chat(&chat).unwrap();
+        worker
+            .archive
+            .set_meta("wassup_backroom_v1", "invalid")
+            .unwrap();
+        worker.handle_command(Command::LoadChats).await;
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Event::BackroomUnavailable(_)
+        ));
+        worker.emit(Event::ChatUpdated(Box::new(chat)));
+        worker.emit(Event::Incoming {
+            chat: id.into(),
+            message: Box::new(super::receipt_tests::own_message("fixture", 1)),
+        });
+        assert!(events.try_recv().is_err());
+        worker.archive.set_meta("wassup_backroom_v1", "[]").unwrap();
+        worker.handle_command(Command::LoadChats).await;
+        assert!(matches!(events.try_recv().unwrap(), Event::Backroom { .. }));
+        assert!(matches!(events.try_recv().unwrap(), Event::Chats(_)));
+        assert!(worker.backroom_ready);
+    }
+
+    #[tokio::test]
+    async fn unlink_resets_backroom_before_the_next_accounts_chat_snapshot() {
+        let (mut worker, events, _, _) = super::receipt_tests::worker();
+        let chat = Chat::new("15550001@s.whatsapp.net".into(), "Fixture".into());
+        worker.archive.upsert_chat(&chat).unwrap();
+        worker.archive.set_backroom(&[chat.id], true).unwrap();
+        // Make reopening the device store fail locally, before a bot can start.
+        let directory = tempfile::tempdir().unwrap();
+        worker.dirs.state = directory.path().join("blocked-state");
+        std::fs::write(&worker.dirs.state, b"fixture").unwrap();
+        worker.on_logged_out().await;
+        assert!(!worker.backroom_ready);
+        assert!(worker.archive.backroom().unwrap().is_empty());
+        events.try_iter().for_each(drop);
+        worker.privacy_ready = true;
+        worker.emit_chats();
+        assert!(
+            matches!(events.try_recv().unwrap(), Event::Backroom { chats } if chats.is_empty())
+        );
+        assert!(matches!(events.try_recv().unwrap(), Event::Chats(chats) if chats.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_backroom_move_blocks_alerts_until_membership_is_reloaded() {
+        let (mut worker, events, _, _) = super::receipt_tests::worker();
+        let id = "15550001@s.whatsapp.net";
+        worker
+            .archive
+            .upsert_chat(&Chat::new(id.into(), "Fixture".into()))
+            .unwrap();
+        worker.archive.execute_for_tests("CREATE TRIGGER fail_backroom BEFORE INSERT ON meta WHEN NEW.key = 'wassup_backroom_v1' BEGIN SELECT RAISE(ABORT, 'fixture'); END;");
+        worker
+            .handle_command(Command::SetBackroom {
+                request: 9,
+                chats: vec![id.into()],
+                backroom: true,
+            })
+            .await;
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Event::BackroomChanged {
+                request: 9,
+                result: Err(_)
+            }
+        ));
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Event::BackroomUnavailable(_)
+        ));
+        worker.emit(Event::Incoming {
+            chat: id.into(),
+            message: Box::new(super::receipt_tests::own_message("fixture", 1)),
+        });
+        assert!(events.try_recv().is_err());
+        assert!(!worker.backroom_ready);
+        worker.handle_command(Command::LoadChats).await;
+        assert!(
+            matches!(events.try_recv().unwrap(), Event::Backroom { chats } if chats.is_empty())
+        );
+        assert!(matches!(events.try_recv().unwrap(), Event::Chats(_)));
+        assert!(worker.backroom_ready);
     }
 
     /// Tiles keep a small animated WebP, falling back to the MP4 rendition.
@@ -20319,6 +20540,7 @@ mod receipt_tests {
         let root =
             std::env::temp_dir().join(format!("zapfast-worker-test-{}-{n}", std::process::id()));
         let worker = Worker {
+            backroom_ready: true,
             privacy_ready: true,
             privacy_confirmed: true,
             privacy_write_failed: false,

@@ -40,6 +40,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::PairWithPhone => 380.0,
                 Dialog::NewContact => 380.0,
                 Dialog::NewChat => 420.0,
+                Dialog::Backroom => {
+                    420.0_f32.min((ui.ctx().content_rect().width() - 48.0).max(180.0))
+                }
                 Dialog::UnlockLockedChats | Dialog::ConfirmLockChat(_) => 380.0,
                 Dialog::ConfirmDeleteChat(_) | Dialog::JoinGroup | Dialog::ConfirmStartOver => {
                     380.0
@@ -97,6 +100,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::PairWithPhone => pair_with_phone(app, ui),
                 Dialog::NewContact => new_contact(app, ui),
                 Dialog::NewChat => new_chat(app, ui),
+                Dialog::Backroom => backroom(app, ui),
                 Dialog::UnlockLockedChats => unlock_locked_chats(app, ui),
                 Dialog::ConfirmLockChat(id) => confirm_lock_chat(app, ui, &id),
                 Dialog::ConfirmDeleteChat(id) => confirm_delete_chat(app, ui, &id),
@@ -606,6 +610,156 @@ pub(super) fn contact_choices(app: &App, needle: &str) -> Vec<crate::model::Cont
         .collect();
     contacts.sort_by_key(|contact| crate::util::search_key(&app.display_name(&contact.id)));
     contacts
+}
+
+/// Selects existing chats for a local move without changing WhatsApp preferences.
+fn backroom(app: &mut App, ui: &mut egui::Ui) {
+    let palette = app.palette;
+    title(
+        ui,
+        app,
+        &crate::i18n::gettext(app.locale, "Add chats to Backroom"),
+    );
+    theme::paragraph(
+        ui,
+        "Messages stay available here without notifications. Calls are unchanged.",
+        theme::regular(13.0),
+        palette.secondary,
+    );
+    let width = ui.available_width();
+    let search = super::widgets::search_field(
+        ui,
+        &palette,
+        egui::Id::new("backroom-picker-search"),
+        &mut app.backroom_picker_search,
+        "Search chats",
+        width,
+    );
+    if ui.memory(|memory| memory.focused().is_none()) {
+        search.request_focus();
+    }
+    let chats: Vec<_> = app.backroom_candidates().into_iter().cloned().collect();
+    let enabled = app.backroom_loaded && app.backroom_pending.is_none();
+    let room = (ui.ctx().content_rect().height() - 270.0).clamp(60.0, 420.0);
+    let list_height = (chats.len().max(1) as f32 * 52.0).min(room);
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::vertical()
+            .id_salt("backroom-picker-chats")
+            .max_height(list_height)
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, true])
+            .show_rows(ui, 52.0, chats.len(), |ui, range| {
+                for chat in &chats[range] {
+                    ui.push_id(&chat.id, |ui| {
+                        let name = app.chat_title(chat);
+                        let selected = app.backroom_picker_selected.contains(&chat.id);
+                        let (rect, response) = ui
+                            .allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
+                        theme::reveal_focus(&response);
+                        response.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::Checkbox,
+                                ui.is_enabled(),
+                                selected,
+                                &name,
+                            )
+                        });
+                        #[cfg(any(test, feature = "demo"))]
+                        ui.ctx().data_mut(|data| {
+                            data.insert_temp(
+                                egui::Id::new(("backroom-picker-chat", &chat.id)),
+                                rect,
+                            )
+                        });
+                        let mut checked = false;
+                        if ui.is_rect_visible(rect) {
+                            if response.hovered() || selected {
+                                super::widgets::dialog_row_highlight(
+                                    ui,
+                                    rect,
+                                    palette.surface_hover,
+                                );
+                            }
+                            let check = Rect::from_center_size(
+                                pos2(rect.right() - 18.0, rect.center().y),
+                                egui::Vec2::splat(20.0),
+                            );
+                            checked = super::widgets::round_check(
+                                ui, &palette, check, &chat.id, selected, enabled, &name,
+                            );
+                            let avatar = Rect::from_center_size(
+                                pos2(rect.left() + 23.0, rect.center().y),
+                                egui::Vec2::splat(38.0),
+                            );
+                            let picture = app.avatar(&chat.id);
+                            super::widgets::paint_avatar(
+                                ui,
+                                &palette,
+                                avatar,
+                                &name,
+                                &chat.id,
+                                picture.as_deref(),
+                            );
+                            let line = super::widgets::line(
+                                ui,
+                                &name,
+                                theme::medium(14.5),
+                                palette.text,
+                                rect.width() - 90.0,
+                                1,
+                            );
+                            line.paint(
+                                ui,
+                                pos2(rect.left() + 50.0, rect.center().y - line.size().y / 2.0),
+                                palette.text,
+                            );
+                        }
+                        if checked || response.clicked() {
+                            app.actions
+                                .push(Action::ToggleBackroomChat(chat.id.clone()));
+                        }
+                    });
+                }
+                if chats.is_empty() {
+                    theme::text(
+                        ui,
+                        "No chats available",
+                        theme::regular(13.0),
+                        palette.secondary,
+                    );
+                }
+            });
+    });
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add_enabled_ui(enabled && !app.backroom_picker_selected.is_empty(), |ui| {
+                    theme::pill_button(
+                        ui,
+                        &palette,
+                        if app.backroom_pending.is_some() {
+                            "Moving…"
+                        } else {
+                            "Move"
+                        },
+                        true,
+                    )
+                })
+                .inner
+                .clicked()
+            {
+                app.actions.push(Action::MoveBackroomSelection);
+            }
+            theme::text(
+                ui,
+                format!("{} selected", app.backroom_picker_selected.len()),
+                theme::regular(13.0),
+                palette.secondary,
+            );
+        });
+    });
 }
 
 /// Draws recipient selection or, for two or more recipients, their

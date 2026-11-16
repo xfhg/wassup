@@ -143,6 +143,13 @@ pub struct SendTurn {
 
 #[derive(Debug)]
 pub enum Command {
+    /// Reloads local chat placement and the chat list without reconnecting.
+    LoadChats,
+    SetBackroom {
+        request: u64,
+        chats: Vec<ChatId>,
+        backroom: bool,
+    },
     FetchBlocklist,
     SetBlocked {
         chat: ChatId,
@@ -363,6 +370,9 @@ pub enum Command {
     /// Searches visible archived message text.
     SearchMessages {
         query: String,
+        backroom: bool,
+        archived: bool,
+        request: u64,
     },
     /// Searches one chat, optionally inside a Unix-second day range.
     SearchChatMessages {
@@ -1246,6 +1256,15 @@ pub enum CaptureExportSelection {
 
 #[derive(Debug)]
 pub enum Event {
+    /// Authoritative local placement, sent before the account's chat snapshot.
+    Backroom {
+        chats: std::collections::HashSet<ChatId>,
+    },
+    BackroomChanged {
+        request: u64,
+        result: Result<std::collections::HashSet<ChatId>, String>,
+    },
+    BackroomUnavailable(String),
     /// Health of the independent, permanent Wassup archive.
     CaptureStatus(crate::capture::CaptureStatus),
     CaptureExportFinished {
@@ -1432,6 +1451,9 @@ pub enum Event {
     /// Message search results with their query, newest first.
     SearchHits {
         query: String,
+        backroom: bool,
+        archived: bool,
+        request: u64,
         messages: Vec<Message>,
     },
     Typing {

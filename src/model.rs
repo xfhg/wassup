@@ -2490,6 +2490,8 @@ pub enum Dialog {
     PairWithPhone,
     /// Contacts and the self-chat shortcut.
     NewChat,
+    /// Moves existing chats into the local quiet section.
+    Backroom,
     /// Manually entered number for messaging or saving a contact.
     NewContact,
     UnlockLockedChats,
@@ -3254,6 +3256,15 @@ pub enum Action {
     DeleteLabel(String),
     /// Shows or leaves the archived chats.
     ShowArchived(bool),
+    ShowBackroom(bool),
+    SetBackroom {
+        chats: Vec<ChatId>,
+        backroom: bool,
+    },
+    OpenBackroomPicker,
+    ToggleBackroomChat(ChatId),
+    MoveBackroomSelection,
+    RetryBackroom,
     /// Shows or hides the starred messages in the left panel.
     ToggleStarred,
     /// Mutes (`true`) or unmutes every followed channel.

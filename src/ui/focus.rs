@@ -36,6 +36,7 @@ pub enum Stop {
     /// and buttons. Show the chat list takes the rail's top while the
     /// list is hidden, and keeps Hide the chat list's place in the order.
     Chats,
+    Backroom,
     Calls,
     Deleted,
     Starred,

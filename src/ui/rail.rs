@@ -1,5 +1,5 @@
 //! The navigation rail on the left of the chat list, as WhatsApp's desktop
-//! clients have it: Chats and Calls at the top; Starred, Archived and Locked
+//! clients have it: Chats, Backroom, Calls and Deleted at the top; Starred, Archived and Locked
 //! chats (while there are any), Settings and our own avatar (the account
 //! switcher) at the bottom. While the chat list is hidden, the chats'
 //! avatars fill the rail between the two, so every chat is still one click
@@ -63,6 +63,7 @@ pub fn lights_overhang(ctx: &egui::Context) -> f32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Destination {
     Chats,
+    Backroom,
     Calls,
     Deleted,
     Starred,
@@ -76,7 +77,10 @@ impl Destination {
     pub fn lit(self, app: &App) -> bool {
         let chats = app.page == Page::Chats && !app.show_starred;
         match self {
-            Self::Chats => chats && !app.show_archived && !app.locked_folder_open(),
+            Self::Chats => {
+                chats && !app.show_backroom && !app.show_archived && !app.locked_folder_open()
+            }
+            Self::Backroom => chats && app.show_backroom,
             Self::Calls => app.page == Page::Calls,
             Self::Deleted => app.page == Page::Deleted,
             Self::Starred => app.page == Page::Chats && app.show_starred,
@@ -111,11 +115,19 @@ impl Destination {
         match self {
             Self::Chats => {
                 to_chats(&mut actions);
+                if app.show_backroom {
+                    actions.push(Action::ShowBackroom(false));
+                }
                 if app.show_archived {
                     actions.push(Action::ShowArchived(false));
                 }
                 if app.locked_folder {
                     actions.push(Action::CloseLockedFolder);
+                }
+            }
+            Self::Backroom => {
+                if !self.lit(app) {
+                    actions.push(Action::ShowBackroom(true));
                 }
             }
             Self::Calls => {
@@ -200,7 +212,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
         .filter(|destination| destination.offered(app))
         .collect();
         let foot = bottom.len() as f32 * (PLATE + GAP) + GAP + AVATAR + GAP;
-        let minimum = 3.0 * CELL
+        let minimum = 4.0 * CELL
             + foot
             + if hidden {
                 CELL + GAP + MIN_AVATARS
@@ -208,7 +220,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
                 0.0
             };
         let height = ui.available_height().max(minimum);
-        egui::ScrollArea::vertical()
+        let carried = app.scroll_route.take(crate::app::ScrollPane::NavRail);
+        let output = egui::ScrollArea::vertical()
             .id_salt("navigation-rail")
             .auto_shrink([false, false])
             .min_scrolled_height(0.0)
@@ -217,11 +230,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
                 // the content keeps its minimum height and scrolls instead
                 // of leaving the bottom buttons beyond the window.
                 ui.set_height(height);
-                for destination in [Destination::Chats, Destination::Calls, Destination::Deleted] {
+                for destination in [
+                    Destination::Chats,
+                    Destination::Backroom,
+                    Destination::Calls,
+                    Destination::Deleted,
+                ] {
                     destination_button(app, ui, &palette, destination, CELL);
                 }
                 if hidden {
-                    // A cell of its own under Calls: nothing above it moves
+                    // A cell of its own below the destinations: nothing above it moves
                     // when the list comes and goes.
                     show_list_button(app, ui, &palette);
                     ui.add_space(GAP / 2.0);
@@ -248,10 +266,27 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
                     destination_button(app, ui, &palette, destination, PLATE);
                 }
                 ui.add_space(GAP);
-                ui.vertical_centered(|ui| {
-                    super::accounts::avatar_button(app, ui, AVATAR).tab_stop(Stop::Profile);
-                });
+                let profile = ui
+                    .vertical_centered(|ui| {
+                        super::accounts::avatar_button(app, ui, AVATAR).tab_stop(Stop::Profile)
+                    })
+                    .inner;
+                // Apply after the nested list, which must not consume this rail gesture.
+                if carried != 0.0 {
+                    ui.scroll_with_delta_animation(
+                        vec2(0.0, carried),
+                        egui::style::ScrollAnimation::none(),
+                    );
+                }
+                profile.rect.top()
             });
+        if output.content_size.y > output.inner_rect.height() {
+            let mut gesture = output.inner_rect;
+            // A new wheel gesture on our avatar still switches accounts.
+            gesture.max.y = gesture.max.y.min(output.inner);
+            app.scroll_route
+                .place(crate::app::ScrollPane::NavRail, gesture);
+        }
     });
     let rect = response.response.rect;
     ui.ctx().data_mut(|data| data.insert_temp(rect_id(), rect));
@@ -306,6 +341,11 @@ fn destination_button(
                 gettext(app.locale, "Chats"),
                 super::keys::label("Ctrl+Shift+1")
             ),
+        ),
+        Destination::Backroom => (
+            Icon::LogOut,
+            Stop::Backroom,
+            gettext(app.locale, "Backroom").into_owned(),
         ),
         Destination::Calls => (
             Icon::Phone,
@@ -426,6 +466,7 @@ mod tests {
         let lit = |app: &App| {
             [
                 Destination::Chats,
+                Destination::Backroom,
                 Destination::Calls,
                 Destination::Deleted,
                 Destination::Starred,
@@ -438,6 +479,9 @@ mod tests {
             .collect::<Vec<_>>()
         };
         assert_eq!(lit(&app), [Destination::Chats]);
+        app.show_backroom = true;
+        assert_eq!(lit(&app), [Destination::Backroom]);
+        app.show_backroom = false;
         app.show_archived = true;
         assert_eq!(lit(&app), [Destination::Archived]);
         app.show_archived = false;
@@ -473,6 +517,24 @@ mod tests {
         assert!(matches!(
             Destination::Chats.actions(&app).as_slice(),
             [Action::ToggleStarred]
+        ));
+    }
+
+    #[test]
+    fn backroom_is_always_offered_and_main_chats_leaves_it() {
+        let (_root, mut app) = app();
+        assert!(Destination::Backroom.offered(&app));
+        assert!(matches!(
+            Destination::Backroom.actions(&app).as_slice(),
+            [Action::ShowBackroom(true)]
+        ));
+        app.show_backroom = true;
+        assert!(Destination::Backroom.lit(&app));
+        assert!(!Destination::Chats.lit(&app));
+        assert!(Destination::Backroom.actions(&app).is_empty());
+        assert!(matches!(
+            Destination::Chats.actions(&app).as_slice(),
+            [Action::ShowBackroom(false)]
         ));
     }
 
