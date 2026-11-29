@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use egui::ColorImage;
@@ -53,6 +53,8 @@ const PREVIEW_SHORT_SIDE: usize = 180;
 const VIDEO_FPS: u32 = TOP_TIER.fps;
 /// RTP video clock (90 kHz) divided by the capture cadence.
 const VIDEO_TS_STRIDE: u32 = 90_000 / VIDEO_FPS;
+/// Maximum age of a locally ringing, unanswered offer.
+pub(crate) const RING_LIMIT: Duration = Duration::from_secs(120);
 /// How often the decoder, while it waits for the peer's first keyframe, asks for one again.
 const FIRST_KEYFRAME_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 /// After a frame failed to reach the engine, how long before another keyframe is tried.
@@ -1648,6 +1650,8 @@ pub struct Call {
     /// When the call was placed or began to ring, Unix seconds: the time its
     /// entry in the chat carries.
     began: i64,
+    /// Monotonic start time used to expire unanswered incoming calls.
+    rang: Instant,
     /// The roster of a group call; `None` for a one-to-one call.
     group: Option<GroupRoster>,
     /// The task joining a call link, until it has joined: hanging up stops it.
@@ -1948,6 +1952,7 @@ impl Call {
                     .is_some_and(VideoPipeline::camera_running),
                 peer_video_request: None,
                 began: crate::util::now(),
+                rang: Instant::now(),
                 video_pipe,
                 remote_video: false,
                 microphone,
@@ -1995,6 +2000,7 @@ impl Call {
             camera_wanted: false,
             peer_video_request: None,
             began: crate::util::now(),
+            rang: Instant::now(),
             group,
             join_task: None,
         }
@@ -2077,6 +2083,7 @@ impl Call {
                     .is_some_and(VideoPipeline::camera_running),
                 peer_video_request: None,
                 began: crate::util::now(),
+                rang: Instant::now(),
                 video_pipe,
                 remote_video: false,
                 microphone: None,
@@ -2190,6 +2197,7 @@ impl Call {
                     .is_some_and(VideoPipeline::camera_running),
                 peer_video_request: None,
                 began: crate::util::now(),
+                rang: Instant::now(),
                 video_pipe,
                 remote_video: false,
                 microphone: None,
@@ -2315,6 +2323,7 @@ impl Call {
             camera_wanted: false,
             peer_video_request: None,
             began: crate::util::now(),
+            rang: Instant::now(),
             group: None,
             join_task: None,
         }
@@ -2332,6 +2341,22 @@ impl Call {
 
     pub fn phase(&self) -> CallPhase {
         self.phase
+    }
+
+    /// True while this exact incoming offer can still be spent on Accept.
+    pub(crate) fn matches_incoming_offer(&self, generation: u64, video: bool) -> bool {
+        self.phase == CallPhase::Incoming
+            && self.incoming.is_some()
+            && self.generation == generation
+            && self.video == video
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_answered(chat: &str) -> Self {
+        Self {
+            phase: CallPhase::Accepted,
+            ..Self::test_snapshot(chat)
+        }
     }
 
     pub fn is_video(&self) -> bool {
@@ -3143,6 +3168,26 @@ impl Call {
             CallOutcome::NoAnswer
         };
         self.ended_by(outcome)
+    }
+
+    /// Puts a call's ring `ago` in the past, for tests of what a long ring does.
+    #[cfg(test)]
+    pub(crate) fn rang_ago(&mut self, ago: Duration) {
+        self.rang = Instant::now() - ago;
+    }
+
+    /// Releases an unanswered offer whose ending never arrived.
+    pub(crate) fn expire_ring(&mut self, now: Instant) -> Option<CallUpdate> {
+        if self.phase != CallPhase::Incoming
+            || now.saturating_duration_since(self.rang) <= RING_LIMIT
+        {
+            return None;
+        }
+        log::warn!("[CALL] an unanswered offer expired");
+        self.phase = CallPhase::Failed;
+        self.outcome = Some(CallOutcome::Missed);
+        self.cleanup();
+        Some(self.update())
     }
 
     /// The call was resolved on another of the account's devices (`elsewhere` says how), or the
@@ -4715,6 +4760,7 @@ mod tests {
             camera_wanted: false,
             peer_video_request: None,
             began: crate::util::now(),
+            rang: Instant::now(),
             group: None,
             join_task: None,
         }
@@ -5299,6 +5345,29 @@ mod tests {
             Some(started),
             "an answered call keeps its start"
         );
+    }
+
+    #[test]
+    fn a_ring_that_outlives_any_offer_ends_as_a_missed_call() {
+        let mut call = dialing();
+        call.direction = CallDirection::Incoming;
+        call.phase = CallPhase::Incoming;
+        let rang = call.rang;
+        assert!(call.expire_ring(rang + RING_LIMIT).is_none());
+        let expired = rang + RING_LIMIT + Duration::from_secs(1);
+        let update = call.expire_ring(expired).expect("the lapsed ring ends");
+        assert_eq!(update.phase, CallPhase::Failed);
+        assert_eq!(update.outcome, Some(CallOutcome::Missed));
+        assert!(
+            call.expire_ring(expired).is_none(),
+            "an ended call does not end twice"
+        );
+
+        // Only a call ringing here lapses: one we placed or one that is up runs as long as it runs.
+        let mut placed = dialing();
+        assert!(placed.expire_ring(placed.rang + RING_LIMIT * 10).is_none());
+        call.phase = CallPhase::Active;
+        assert!(call.expire_ring(expired).is_none());
     }
 
     #[test]

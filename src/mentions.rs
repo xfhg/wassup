@@ -1,10 +1,12 @@
-//! Mentioning everyone in a group.
+//! Mentioning everyone in a group, and spelling out mentions in forwards.
 //!
 //! The message body keeps the visible token `@all`. A localized word, such
 //! as `@todos`, is only a way to type it: the composer rewrites that word to
 //! `@all` when the sender is allowed to mention everyone. Bit 1 of
 //! `ContextInfo.non_jid_mentions` is what notifies the group. The stored
 //! mention id is [`ALL_ID`], which is not a JID.
+
+use std::collections::HashMap;
 
 use crate::i18n::{self, Locale};
 use crate::model::MentionRef;
@@ -136,6 +138,38 @@ pub fn everyone_query_matches(query: &str, alias: &str) -> bool {
     query.is_empty() || ALL_USER.starts_with(&query) || alias.to_lowercase().starts_with(&query)
 }
 
+/// Writes each `@<user>` token that names one of `names` (`user`, name) as
+/// `@<name>`, for a forward, which carries no mentions: WhatsApp sends it
+/// without them so nobody is tagged again, and the bare token would read as a
+/// number or privacy id. The token is a whole run of digits after an `@`
+/// that starts a mention, as the message view reads it. Other tokens,
+/// `@all` among them, stay as they are.
+pub fn spell_out(text: &str, names: &HashMap<&str, &str>) -> String {
+    if names.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (at, _) in text.match_indices('@') {
+        if at < copied || !boundary_before(text, at) {
+            continue;
+        }
+        let digits = text[at + 1..]
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(text.len() - at - 1);
+        let user = &text[at + 1..at + 1 + digits];
+        let Some(name) = names.get(user) else {
+            continue;
+        };
+        out.push_str(&text[copied..at]);
+        out.push('@');
+        out.push_str(name);
+        copied = at + 1 + digits;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
 fn token_end(text: &str, at: usize, token: &str, ignore_case: bool) -> Option<usize> {
     if !text.get(at..)?.starts_with('@') || !boundary_before(text, at) {
         return None;
@@ -190,6 +224,25 @@ fn same_letter(left: char, right: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_forward_spells_out_the_people_it_names() {
+        let names = HashMap::from([("100000000001", "Ada"), ("4915700000002", "Beatriz")]);
+        assert_eq!(
+            spell_out("@100000000001 and (@4915700000002), see @all", &names),
+            "@Ada and (@Beatriz), see @all"
+        );
+        // Only a whole token that starts a mention, and only a known one.
+        assert_eq!(
+            spell_out(
+                "@1000000000012 a@100000000001 @999999999 @100000000001.",
+                &names
+            ),
+            "@1000000000012 a@100000000001 @999999999 @Ada."
+        );
+        assert_eq!(spell_out("@", &names), "@");
+        assert_eq!(spell_out("@100000000001", &HashMap::new()), "@100000000001");
+    }
 
     #[test]
     fn the_wire_token_is_a_whole_word() {

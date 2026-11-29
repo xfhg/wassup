@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 
 pub(super) type Key = Arc<Zeroizing<[u8; 32]>>;
 
-const SERVICE: &str = "local.wassup.capture";
+const SERVICE: &str = "xfhg.wassup.capture";
 const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 static KEY_CREATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

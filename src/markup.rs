@@ -296,20 +296,24 @@ fn parse(text: &str, mentions: &[Mention]) -> Vec<Span> {
     spans
 }
 
-/// Inline markers within one line.
-fn inline(line: &str) -> Vec<Span> {
-    let chars: Vec<char> = line.chars().collect();
-    let mut spans = Vec::new();
-    let mut run = String::new();
-    // bold, italic, strike
+/// The last possible closing marker for each of bold, italic and strikethrough.
+fn last_marker_closers(chars: &[char]) -> [Option<usize>; 3] {
     let mut last_closer = [None; 3];
     for (i, ch) in chars.iter().enumerate() {
         if let Some(index) = ['*', '_', '~'].iter().position(|marker| marker == ch)
-            && is_closer(&chars, i)
+            && is_closer(chars, i)
         {
             last_closer[index] = Some(i);
         }
     }
+    last_closer
+}
+
+fn inline(line: &str) -> Vec<Span> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut spans = Vec::new();
+    let mut run = String::new();
+    let last_closer = last_marker_closers(&chars);
     let mut flags = [false; 3];
     let flush = |run: &mut String, spans: &mut Vec<Span>, flags: [bool; 3]| {
         if !run.is_empty() {
@@ -831,6 +835,33 @@ mod tests {
             .into_iter()
             .map(|span| (span.text, span.bold, span.italic, span.strike, span.mono))
             .collect()
+    }
+
+    #[test]
+    fn indexed_closers_agree_with_a_forward_search() {
+        let alphabet = ['*', '_', '~', 'a', ' ', '1', '.', '語'];
+        let mut seed = 12345_u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as usize
+        };
+        for _ in 0..3000 {
+            let chars: Vec<_> = (0..next() % 14)
+                .map(|_| alphabet[next() % alphabet.len()])
+                .collect();
+            let last = last_marker_closers(&chars);
+            for (index, marker) in ['*', '_', '~'].into_iter().enumerate() {
+                for opener in 0..chars.len() {
+                    let expected = (opener + 1..chars.len())
+                        .any(|i| chars[i] == marker && is_closer(&chars, i));
+                    assert_eq!(
+                        last[index].is_some_and(|closer| closer > opener),
+                        expected,
+                        "{chars:?}, {opener}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

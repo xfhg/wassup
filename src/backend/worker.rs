@@ -66,6 +66,8 @@ mod prefetch;
 mod star_recovery;
 mod sticker_pace;
 mod stickers;
+#[cfg(test)]
+mod write_batching;
 
 use super::{
     Command, Event, GroupEdit, LinkStatus, MessageRemovalOutcome, Refusal, SendTurn, Unsent, Waker,
@@ -783,6 +785,21 @@ impl Downloadable for PhoneSticker {
     }
 }
 
+/// The number WhatsApp has an account under, from its answer to a registration check, for the
+/// chat to open under. It can differ from the number typed: many Brazilian mobiles are still
+/// registered without the ninth digit their numbers gained later, and a chat opened under the
+/// typed form reaches nobody. The typed number stands when the answer names no phone number,
+/// such as a privacy id with none disclosed.
+fn registered_number(typed: &str, jid: &Jid, pn_jid: Option<&Jid>) -> String {
+    [Some(jid), pn_jid]
+        .into_iter()
+        .flatten()
+        .find(|jid| {
+            jid.is_pn() && !jid.user.is_empty() && jid.user.bytes().all(|b| b.is_ascii_digit())
+        })
+        .map_or_else(|| typed.to_owned(), |jid| jid.user.to_string())
+}
+
 /// The device name shown in WhatsApp's Linked Devices list, with the
 /// hostname appended so multiple machines can be told apart (#210).
 fn device_name() -> String {
@@ -862,6 +879,7 @@ fn behind_a_search(queued: Vec<Command>) -> BehindASearch {
 }
 
 /// Runs the protocol worker, receiving commands and waking the interface for emitted events.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     dirs: AccountDirs,
     events: std::sync::mpsc::Sender<Event>,
@@ -870,6 +888,7 @@ pub async fn run(
     waker: Waker,
     mut recovering: bool,
     export_allowed: Arc<std::sync::Mutex<super::ExportPermission>>,
+    journal_writes: Arc<crate::capture::JournalWrites>,
 ) {
     let barrier = dirs.state.join("unlink-pending");
     recovering |= barrier.try_exists().unwrap_or(true);
@@ -1014,6 +1033,7 @@ pub async fn run(
                 .set_meta(star_recovery::STARS_RECOVERED, "complete")
                 .is_ok());
     let mut worker = Worker {
+        after_commit: Default::default(),
         unlink_pending: false,
         backroom_ready: false,
         privacy_ready: privacy_confirmed,
@@ -1043,6 +1063,7 @@ pub async fn run(
         waker,
         archive,
         capture_root: crate::capture::default_root(),
+        journal_writes,
         capture: None,
         capture_gate: None,
         capture_media: None,
@@ -1236,32 +1257,7 @@ pub async fn run(
                     Some(command) => worker.handle_command(command).await,
                 }
             }
-            Some(event) = wa_events.recv() => match event {
-                RuntimeEvent::WhatsApp { session, gate, event } => {
-                    worker.gated_whatsapp_event(session, &gate, event).await;
-                }
-                RuntimeEvent::MessageRemoval { generation, event } => {
-                    worker.handle_session_deletion(generation, event).await;
-                }
-                RuntimeEvent::PreferencesRecovered {
-                    generation,
-                    locks,
-                    complete,
-                } => {
-                    worker.preferences_recovered(generation, locks, complete);
-                }
-                RuntimeEvent::FavoriteChatsRead { generation, complete } => {
-                    worker.favorite_chats_read(generation, complete);
-                }
-                RuntimeEvent::LinkPreviewsRead { generation, complete } => {
-                    worker.link_previews_read(generation, complete);
-                }
-                RuntimeEvent::PresenceSent {
-                    generation,
-                    online,
-                    succeeded,
-                } => worker.presence_sent(generation, online, succeeded),
-            },
+            Some(event) = wa_events.recv() => worker.runtime_events(event, &mut wa_events).await,
             Some(event) = async {
                 match call_events.as_mut() {
                     Some(events) => events.recv().await.ok(),
@@ -1313,6 +1309,131 @@ pub async fn run(
     worker.stop_capture_export().await;
     worker.shutdown_call().await;
     worker.stop_bot().await;
+}
+
+const EVENT_BATCH: usize = 500;
+const EVENT_BATCH_TIME: Duration = Duration::from_millis(250);
+
+impl Worker {
+    /// Only already-resolved, account-owned deletions can share an event transaction.
+    /// Other events can pair a device, change a lock, migrate an alias, or await I/O.
+    fn batchable_removal(&self, event: &RuntimeEvent) -> bool {
+        self.capture_gate
+            .as_ref()
+            .is_none_or(|gate| gate.is_ready())
+            && matches!(event, RuntimeEvent::MessageRemoval { generation, event }
+            if *generation == self.privacy_generation
+                && matches!(event.as_ref(), wa_events::Event::DeleteMessageForMeUpdate(update)
+                    if !update.chat_jid.is_lid()
+                        || self.lid_to_pn.contains_key(update.chat_jid.user_base())))
+    }
+
+    async fn runtime_events(
+        &mut self,
+        first: RuntimeEvent,
+        waiting: &mut mpsc::UnboundedReceiver<RuntimeEvent>,
+    ) {
+        if !self.batchable_removal(&first) || waiting.is_empty() || !self.begin_write_batch() {
+            self.runtime_event(first).await;
+            return;
+        }
+        let started = Instant::now();
+        let mut applied = Vec::new();
+        let mut next = Some(first);
+        while let Some(event) = next.take() {
+            if !self.batchable_removal(&event) {
+                next = Some(event);
+                break;
+            }
+            if let RuntimeEvent::MessageRemoval { generation, event } = event {
+                self.handle_session_deletion(generation, event.clone())
+                    .await;
+                applied.push((generation, event));
+            }
+            if applied.len() == EVENT_BATCH || started.elapsed() >= EVENT_BATCH_TIME {
+                break;
+            }
+            next = waiting.try_recv().ok();
+        }
+        if !self.commit_write_batch() {
+            // An outer-commit failure rolled back every deletion. Repair them individually.
+            for (generation, event) in applied {
+                self.handle_session_deletion(generation, event).await;
+            }
+        }
+        if let Some(boundary) = next {
+            self.runtime_event(boundary).await;
+        }
+    }
+
+    async fn runtime_event(&mut self, event: RuntimeEvent) {
+        match event {
+            RuntimeEvent::WhatsApp {
+                session,
+                gate,
+                event,
+            } => {
+                self.gated_whatsapp_event(session, &gate, event).await;
+            }
+            RuntimeEvent::MessageRemoval { generation, event } => {
+                self.handle_session_deletion(generation, event).await;
+            }
+            RuntimeEvent::PreferencesRecovered {
+                generation,
+                locks,
+                complete,
+            } => {
+                self.preferences_recovered(generation, locks, complete);
+            }
+            RuntimeEvent::FavoriteChatsRead {
+                generation,
+                complete,
+            } => {
+                self.favorite_chats_read(generation, complete);
+            }
+            RuntimeEvent::LinkPreviewsRead {
+                generation,
+                complete,
+            } => {
+                self.link_previews_read(generation, complete);
+            }
+            RuntimeEvent::PresenceSent {
+                generation,
+                online,
+                succeeded,
+            } => self.presence_sent(generation, online, succeeded),
+        }
+    }
+
+    fn begin_write_batch(&mut self) -> bool {
+        if self.archive.begin_batch().is_err() {
+            return false;
+        }
+        *self.after_commit.get_mut() = Some(Vec::new());
+        true
+    }
+
+    fn commit_write_batch(&mut self) -> bool {
+        let Some(events) = self.after_commit.get_mut().take() else {
+            return true;
+        };
+        if self.archive.end_batch().is_err() {
+            // History caches contact names as it files them. Restore the committed
+            // names so a subsequent replay also retries their database updates.
+            if let Ok(contacts) = self.archive.contacts() {
+                self.contacts = contacts.into_iter().map(|c| (c.id.clone(), c)).collect();
+            }
+            self.emit(Event::Error(
+                "Could not commit a group of archive writes. Check free space and storage access."
+                    .into(),
+            ));
+            return false;
+        }
+        for event in events {
+            self.emit(event);
+        }
+        true
+    }
 }
 
 enum RuntimeEvent {
@@ -1510,6 +1631,8 @@ enum AwaitingAck {
 }
 
 struct Worker {
+    /// Archive-derived UI events are delivered only after the outer transaction commits.
+    after_commit: std::cell::RefCell<Option<Vec<Event>>>,
     /// Suppresses reads, pairing and old completions until cleanup succeeds.
     unlink_pending: bool,
     /// Chat placement must be known before chat lists or message alerts can appear.
@@ -1596,6 +1719,7 @@ struct Worker {
     archive: Archive,
     /// Stable across capture replacement, relinking, and fixture restarts.
     capture_root: PathBuf,
+    journal_writes: Arc<crate::capture::JournalWrites>,
     capture: Option<Arc<crate::capture::Capture>>,
     capture_gate: Option<Arc<capture_bridge::CaptureGate>>,
     capture_media: Option<crate::capture::media::MediaWorker>,
@@ -2057,6 +2181,10 @@ impl Worker {
     }
 
     fn emit(&self, mut event: Event) {
+        if let Some(events) = self.after_commit.borrow_mut().as_mut() {
+            events.push(event);
+            return;
+        }
         if !self.backroom_ready
             && matches!(
                 event,
@@ -2086,6 +2214,7 @@ impl Worker {
                     | Event::BlocklistMapped { .. }
                     | Event::Chats(_)
                     | Event::Drafts(_)
+                    | Event::DraftStored { .. }
                     | Event::ChatHits { .. }
                     | Event::ChatUpdated(_)
                     | Event::Messages { .. }
@@ -2400,7 +2529,9 @@ impl Worker {
                     None => Event::Chats(chats),
                 });
                 self.emit_labels();
-                self.emit(Event::Drafts(self.archive.drafts().unwrap_or_default()));
+                if let Ok(drafts) = self.archive.drafts() {
+                    self.emit(Event::Drafts(drafts));
+                }
             }
             Err(error) => log::warn!("could not list chats: {error}"),
         }
@@ -4280,9 +4411,20 @@ impl Worker {
 
     /// The callback owns its original generation, even if it runs after logout.
     async fn handle_session_deletion(&mut self, generation: u64, event: Arc<wa_events::Event>) {
-        if generation == self.privacy_generation {
-            self.handle_wa_event(event).await;
+        if generation != self.privacy_generation {
+            return;
         }
+        // The first deletion can arrive just ahead of PairSuccess. It records this
+        // account as the owner, which requires the same verified and flushed device.
+        if self
+            .capture_gate
+            .as_ref()
+            .is_some_and(|gate| !gate.is_ready())
+            && !self.activate_paired_capture(None).await
+        {
+            return;
+        }
+        self.handle_wa_event(event).await;
     }
 
     /// Takes an event only from the connection that is still this account's.
@@ -6645,8 +6787,20 @@ impl Worker {
                         );
                     }
                 }
-                let filed = self.apply_history(parsed, !on_demand);
-                if on_demand {
+                let filed = match self.file_history(parsed, !on_demand, true) {
+                    Some(filed) => Some(filed),
+                    None => {
+                        // The phone may send this chunk only once. Decode its retained bytes
+                        // again and commit statements individually, as before batching.
+                        let compressed = lazy.compressed_bytes().clone();
+                        match tokio::task::spawn_blocking(move || parse_history(&compressed)).await
+                        {
+                            Ok(Ok(parsed)) => self.file_history(parsed, !on_demand, false),
+                            _ => None,
+                        }
+                    }
+                };
+                if on_demand && let Some(filed) = filed {
                     self.answer_older(filed, session.as_deref());
                 }
             }
@@ -6666,14 +6820,21 @@ impl Worker {
 
     /// Archives a history chunk. `metadata` controls chat-state updates.
     /// Returns each chat's message count and whether the phone has more.
+    #[cfg(test)]
     fn apply_history(
         &mut self,
         parsed: ParsedHistory,
         metadata: bool,
     ) -> Vec<(ChatId, usize, Option<bool>)> {
-        // Chats whose listed pictures, documents or links changed, told
-        // once each rather than once per imported message.
-        let mut media_changed_in: HashSet<ChatId> = HashSet::new();
+        self.file_history(parsed, metadata, true).unwrap()
+    }
+
+    fn file_history(
+        &mut self,
+        parsed: ParsedHistory,
+        metadata: bool,
+        batch: bool,
+    ) -> Option<Vec<(ChatId, usize, Option<bool>)>> {
         for (lid, pn) in &parsed.lids {
             if let (Some(lid), Some(pn)) = (Self::jid_of(lid), Self::jid_of(pn)) {
                 self.learn_pair(&lid, &pn);
@@ -6709,12 +6870,33 @@ impl Worker {
             }
         }
         let mut filed = Vec::new();
+        let mut incomplete = false;
         for (id, name) in &parsed.push_names {
             let id = self.canonical_str(id);
             self.remember_push_name(&id, name);
         }
         for mut chat in parsed.chats {
             let id = self.canonical_str(&chat.id);
+            let mut media_changed = false;
+            // A history lock is a publication boundary for exports and the interface.
+            // It must reach other archive readers immediately. Aliases were reconciled above.
+            // Undelivered read/reaction events and poll requests can be consumed only once.
+            // Keep those chats outside a transaction that may have to be replayed.
+            let standalone = chat.locked.is_some()
+                || self.early.has_pending_for(&id)
+                || !chat.reactions.is_empty()
+                || !chat.poll_updates.is_empty()
+                || chat
+                    .messages
+                    .iter()
+                    .any(|row| matches!(row.content, Content::Poll { .. }));
+            if standalone {
+                if !self.commit_write_batch() {
+                    return None;
+                }
+            } else if batch && self.after_commit.get_mut().is_none() {
+                self.begin_write_batch();
+            }
             if id.ends_with("@broadcast") {
                 continue;
             }
@@ -6790,6 +6972,7 @@ impl Worker {
                 }
                 if self.archive.upsert_chat(&row).is_err() {
                     log::warn!("could not store a chat");
+                    incomplete = true;
                     continue;
                 }
                 // History has no lock timestamp, so it must not supersede
@@ -6964,20 +7147,8 @@ impl Worker {
                     forwarded: message.forwarded,
                     thumbnail: message.thumbnail,
                 };
-                let mut poll_history_received = false;
                 let raw =
                     ensure_message_secret(message.raw, secrets.get(&row.id).map(Vec::as_slice));
-                if matches!(row.content, Content::Poll { .. }) {
-                    if let Ok(raw) = wa::Message::decode_from_slice(&raw) {
-                        self.remember_poll(
-                            &row,
-                            &raw,
-                            &poll_creator,
-                            message.poll_secret.as_deref(),
-                        );
-                    }
-                    poll_history_received = self.history_poll_votes(&row, &message.poll_votes);
-                }
                 // History replays and on-demand chunks can repeat a message the
                 // archive already holds; keep the files it already downloaded.
                 let mut keep_raw = false;
@@ -7019,29 +7190,36 @@ impl Worker {
                 {
                     failed += 1;
                     log::warn!("could not store a history message: {error}");
+                    continue;
+                }
+                if live_location_changed || status_advanced {
+                    self.emit_message(&id, &row.id);
+                }
+                self.retire_local_call_twins(&row);
+                if existed {
+                    repeated += 1;
                 } else {
-                    if live_location_changed || status_advanced {
-                        self.emit_message(&id, &row.id);
-                    }
-                    self.retire_local_call_twins(&row);
-                    if existed {
-                        repeated += 1;
-                    } else {
-                        added += 1;
-                    }
-                    if before.as_ref() != Some(&row.content)
-                        && (before.as_ref().is_some_and(Content::listable)
-                            || row.content.listable())
-                    {
-                        media_changed_in.insert(id.clone());
-                    }
+                    added += 1;
+                }
+                if before.as_ref() != Some(&row.content)
+                    && (before.as_ref().is_some_and(Content::listable) || row.content.listable())
+                {
+                    media_changed = true;
                 }
                 self.settle_early_events(&id, &row.id);
                 if group {
                     self.file_history_receipts(&id, &row.id, &message.receipts);
                 }
                 if matches!(row.content, Content::Poll { .. }) {
-                    if poll_history_received {
+                    if let Ok(raw) = wa::Message::decode_from_slice(&raw) {
+                        self.remember_poll(
+                            &row,
+                            &raw,
+                            &poll_creator,
+                            message.poll_secret.as_deref(),
+                        );
+                    }
+                    if self.history_poll_votes(&row, &message.poll_votes) {
                         let _ = self.archive.mark_poll_history(&id, &row.id);
                         self.poll_history.finish(&id, &row.id);
                     }
@@ -7108,7 +7286,7 @@ impl Worker {
                     .flatten()
                     .is_some_and(|old| old.content.listable())
                 {
-                    media_changed_in.insert(id.clone());
+                    media_changed = true;
                 }
                 let _ = self
                     .archive
@@ -7148,22 +7326,43 @@ impl Worker {
             {
                 let _ = self.archive.history_marked_unread(&id, marked);
             }
-            if chat.more_on_phone == Some(false) {
+            if failed == 0 && chat.more_on_phone == Some(false) {
                 // The phone holds nothing older (or will not share it): later
                 // sessions skip asking instead of waiting out a silent phone.
                 let _ = self.archive.set_history_start(&id);
             }
-            filed.push((id, count, chat.more_on_phone));
+            if media_changed {
+                // Deliver with this chat's commit, even when a later segment needs replay.
+                self.emit(Event::ChatSharedChanged(id.clone()));
+            }
+            if failed == 0 {
+                filed.push((id, count, chat.more_on_phone));
+            } else {
+                // Keep the good rows visible. The outstanding page request may
+                // time out and retry, but an incomplete page cannot finish it.
+                incomplete = true;
+                self.emit_chat(&id);
+            }
+        }
+        if !self.commit_write_batch() {
+            return None;
+        }
+        if incomplete {
+            if batch {
+                // Re-decode the original chunk and retry once on its own statements.
+                return None;
+            }
+            self.emit(Event::Error(
+                "Could not save part of the chat history. Check free space and storage access."
+                    .into(),
+            ));
         }
         self.pump_poll_votes();
         self.pump_poll_history();
         for (id, _, _) in &filed {
             self.emit_chat(id);
         }
-        for chat in media_changed_in {
-            self.emit(Event::ChatSharedChanged(chat));
-        }
-        filed
+        Some(filed)
     }
 
     /// Completes the requests an on-demand history chunk answers. `session`
@@ -7595,6 +7794,40 @@ impl Worker {
         });
     }
 
+    async fn save_draft(&self, chat: ChatId, text: String, ticket: u64) -> bool {
+        let at = crate::util::now();
+        let write = || self.archive.set_draft_durable(&chat, &text, at);
+        let mut result = write();
+        if result.as_ref().is_err_and(|error| {
+            matches!(
+                error.sqlite_error_code(),
+                Some(
+                    rusqlite::ErrorCode::DatabaseBusy
+                        | rusqlite::ErrorCode::DatabaseLocked
+                        | rusqlite::ErrorCode::SystemIoFailure
+                        | rusqlite::ErrorCode::OperationInterrupted
+                )
+            )
+        }) {
+            // Keep the write on this account worker while a short-lived storage error clears.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            result = write();
+        }
+        if result.is_err() {
+            log::warn!("could not save an encrypted draft");
+            self.emit(Event::Error(
+                "Could not save the draft. Check free space and storage access.".into(),
+            ));
+        }
+        let saved = result.is_ok();
+        self.emit(Event::DraftStored {
+            chat,
+            ticket,
+            digest: saved.then(|| super::draft_digest(&text)),
+        });
+        saved
+    }
+
     /// Applies a UI or task command after checking current send permissions.
     async fn handle_command(&mut self, command: Command) {
         if matches!(&command, Command::StickerMade { session, .. } if *session != self.account_session)
@@ -7602,6 +7835,14 @@ impl Worker {
             return;
         }
         if self.unlink_pending {
+            if let Command::CaptureTurnFinished(finished) = command {
+                let _ = finished.send(());
+                return;
+            }
+            if let Command::WriteDraft { stored, .. } = command {
+                let _ = stored.send(super::DraftWrite::Retired);
+                return;
+            }
             if matches!(command, Command::Unlink | Command::Reconnect) {
                 self.on_logged_out().await;
             }
@@ -7654,6 +7895,7 @@ impl Worker {
             return;
         }
         match command {
+            Command::CaptureTurnFinished(finished) => { let _ = finished.send(()); }
             Command::LoadChats => {
                 if self.load_backroom() {
                     self.emit_chats();
@@ -7784,13 +8026,15 @@ impl Worker {
             }
             // Stores the open chat's unsent text, or clears it when empty.
             Command::SaveDraft { chat, text } => {
-                let at = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|elapsed| elapsed.as_secs() as i64)
-                    .unwrap_or_default();
-                if let Err(error) = self.archive.set_draft(&chat, &text, at) {
-                    eprintln!("draft not stored: {error}");
-                }
+                self.save_draft(chat, text, 0).await;
+            }
+            Command::WriteDraft { chat, text, ticket, stored } => {
+                let outcome = if self.save_draft(chat, text, ticket).await {
+                    super::DraftWrite::Saved
+                } else {
+                    super::DraftWrite::Failed
+                };
+                let _ = stored.send(outcome);
             }
             Command::Composing { chat, composing } => {
                 let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(&chat)) else {
@@ -8711,12 +8955,20 @@ impl Worker {
                 let jid = Jid::pn(&phone);
                 let generation = self.contact_generation;
                 tokio::spawn(async move {
-                    // Use WhatsApp's registration check before opening the chat.
+                    // Use WhatsApp's registration check before opening the chat, and open it
+                    // under the number the check answers with, which need not be the one typed.
                     let registered = client
                         .contacts()
                         .is_on_whatsapp(&[jid])
                         .await
-                        .map(|results| results.iter().any(|result| result.is_registered))
+                        .map(|results| {
+                            results
+                                .iter()
+                                .find(|result| result.is_registered)
+                                .map(|result| {
+                                    registered_number(&phone, &result.jid, result.pn_jid.as_ref())
+                                })
+                        })
                         .map_err(|_| "Could not check the number. Please try again.".to_owned());
                     let _ = commands.send(Command::ContactChecked {
                         generation,
@@ -8741,9 +8993,9 @@ impl Worker {
                 if generation != self.contact_generation {
                     return;
                 }
-                match registered {
-                    Ok(true) => {}
-                    Ok(false) => {
+                let number = match registered {
+                    Ok(Some(number)) => number,
+                    Ok(None) => {
                         self.emit(Event::ContactFailed {
                             request,
                             error: "This number is not on WhatsApp".to_owned(),
@@ -8754,8 +9006,11 @@ impl Worker {
                         self.emit(Event::ContactFailed { request, error });
                         return;
                     }
+                };
+                if number != phone {
+                    log::info!("the number typed is registered on WhatsApp in another form");
                 }
-                let id = format!("{phone}@s.whatsapp.net");
+                let id = format!("{number}@s.whatsapp.net");
                 if let Some(full_name) = full_name.clone() {
                     self.save_contact(id.clone(), full_name, first_name, to_phone);
                 }
@@ -10533,7 +10788,7 @@ impl Worker {
         message_id: &str,
         to_chat: &ChatId,
     ) -> Option<(String, wa::Message, Option<u32>)> {
-        let Ok(Some(source)) = self.archive.message(from_chat, message_id) else {
+        let Ok(Some(mut source)) = self.archive.message(from_chat, message_id) else {
             self.emit(Event::Error(
                 "This message is not stored on this computer".to_owned(),
             ));
@@ -10568,8 +10823,12 @@ impl Worker {
         // Our own words are not marked forwarded, as on the phone, unless
         // they were a forward to begin with.
         let own = source.from_me && !original.get_base_message().is_forwarded();
-        let (message, expiration) =
+        let (mut message, expiration) =
             outgoing_forward(&original, self.ephemeral_expiration(to_chat), own);
+        if !self.set_forward_body(&mut source, &original, &mut message) {
+            self.emit(Event::Error("This message cannot be forwarded".to_owned()));
+            return None;
+        }
         let client = self.client.clone()?;
         let id = client.generate_message_id().into_string();
         let mentions = self.mentions_of(&recorded_mention_ids(&message));
@@ -10588,6 +10847,119 @@ impl Worker {
             return None;
         }
         Some((id, message, expiration))
+    }
+
+    /// The archive keeps the original protocol envelope for attachment keys. Accepted
+    /// edits and their mentions live in the displayed row. Use that row for both copies.
+    fn set_forward_body(
+        &self,
+        source: &mut Message,
+        original: &wa::Message,
+        message: &mut wa::Message,
+    ) -> bool {
+        let legacy_mentions;
+        let mentions = if !source.edited && source.mentions.is_empty() {
+            legacy_mentions = self.mentions_of(&mentioned_of(original.get_base_message()));
+            &legacy_mentions
+        } else {
+            &source.mentions
+        };
+        let names: HashMap<_, _> = mentions
+            .iter()
+            .filter_map(|mention| {
+                let id = self.canonical_str(&mention.id);
+                let profile = if self.is_me(&id) {
+                    self.me_name.as_ref()
+                } else {
+                    self.contacts
+                        .get(&id)
+                        .or_else(|| self.contacts.get(&mention.id))
+                        .and_then(|contact| contact.push_name.as_ref())
+                }?;
+                (!profile.trim().is_empty()).then_some((mention.user.as_str(), profile.as_str()))
+            })
+            .collect();
+        if names.is_empty() && !source.edited {
+            return true;
+        }
+        let (caption, wire_caption) = match &mut source.content {
+            Content::Text { text, preview } => {
+                let spelled = crate::mentions::spell_out(text, &names);
+                if source.edited
+                    && (preview.is_none()
+                        || !matches!(classify(message), Some(Content::Text { text: raw, preview: old }) if raw == *text && old == *preview))
+                {
+                    // A superseded URL, thumbnail or title from the old envelope
+                    // must not travel with a new body. Retain destination context.
+                    let context = context_of(message).cloned().unwrap_or_default();
+                    *message = wa::Message::text_with_context(spelled.clone(), context);
+                    // The row's thumbnail can still belong to the original URL.
+                    // Only the edited preview's text is available in this case.
+                    if let Some(current) = preview
+                        .as_ref()
+                        .filter(|p| p.title.is_some() || p.description.is_some())
+                    {
+                        attach_preview(
+                            message,
+                            &current.url,
+                            &crate::model::ComposedPreview {
+                                preview: current.clone(),
+                                thumbnail: None,
+                            },
+                        );
+                    } else {
+                        *preview = None;
+                    }
+                    source.thumbnail = None;
+                } else if let Some(extended) = message.extended_text_message.as_option_mut() {
+                    extended.text = Some(spelled.clone());
+                } else if message.conversation.is_some() {
+                    message.conversation = Some(spelled.clone());
+                } else {
+                    return *text == spelled && !source.edited;
+                }
+                *text = spelled;
+                return true;
+            }
+            Content::Image { caption, .. } => (
+                caption,
+                message
+                    .image_message
+                    .as_option_mut()
+                    .map(|m| &mut m.caption),
+            ),
+            Content::Video { caption, .. } => (
+                caption,
+                message
+                    .video_message
+                    .as_option_mut()
+                    .or_else(|| message.ptv_message.as_option_mut())
+                    .map(|m| &mut m.caption),
+            ),
+            Content::Document { caption, .. } => (
+                caption,
+                message
+                    .document_message
+                    .as_option_mut()
+                    .map(|m| &mut m.caption),
+            ),
+            Content::StickerPack { caption, .. } => (
+                caption,
+                message
+                    .sticker_pack_message
+                    .as_option_mut()
+                    .map(|m| &mut m.caption),
+            ),
+            _ => return true,
+        };
+        let Some(wire_caption) = wire_caption else {
+            return false;
+        };
+        *caption = caption
+            .as_deref()
+            .map(|text| crate::mentions::spell_out(text, &names));
+        wire_caption.clone_from(caption);
+        true
     }
 
     fn mark_read(&mut self, chat: ChatId, receipts: bool) {
@@ -15625,6 +15997,7 @@ mod tests {
                         Waker::default(),
                         false,
                         Default::default(),
+                        Default::default(),
                     ));
             });
             (commands, output, thread)
@@ -15894,6 +16267,57 @@ mod tests {
         );
     }
 
+    /// A Brazilian mobile typed with its ninth digit, registered on WhatsApp without it, opens
+    /// the chat under the registered number, where messages are delivered (#1030).
+    #[tokio::test]
+    async fn a_contact_opens_under_the_number_whatsapp_has_it_under() {
+        let (mut worker, events, _, _) = super::receipt_tests::worker();
+        worker
+            .handle_command(Command::ContactChecked {
+                generation: worker.contact_generation,
+                request: 42,
+                phone: "5571988887777".into(),
+                full_name: None,
+                first_name: None,
+                to_phone: false,
+                registered: Ok(Some("557188887777".into())),
+            })
+            .await;
+        let events: Vec<_> = events.try_iter().collect();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                Event::ContactReady { request: 42, id, .. } if id == "557188887777@s.whatsapp.net"
+            )),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn the_registered_number_comes_from_whatsapps_answer() {
+        let pn = |user: &str| Jid::pn(user);
+        // The answer names the account by its registered number, without the ninth digit.
+        assert_eq!(
+            registered_number("5571988887777", &pn("557188887777"), None),
+            "557188887777"
+        );
+        // A privacy id answer carries the number beside it.
+        let lid: Jid = "200000000000001@lid".parse().unwrap();
+        assert_eq!(
+            registered_number("5571988887777", &lid, Some(&pn("557188887777"))),
+            "557188887777"
+        );
+        // An answer that names no phone number leaves the typed one.
+        assert_eq!(
+            registered_number("5571988887777", &lid, None),
+            "5571988887777"
+        );
+        assert_eq!(
+            registered_number("15550000001", &pn("15550000001"), None),
+            "15550000001"
+        );
+    }
+
     /// Malformed recipients are rejected before any number lookup is dispatched.
     #[tokio::test]
     async fn malformed_numbers_are_refused_before_contact_lookup() {
@@ -15926,7 +16350,7 @@ mod tests {
                     full_name,
                     first_name: None,
                     to_phone: true,
-                    registered: Ok(true),
+                    registered: Ok(Some("15550000001".into())),
                 })
                 .await;
             worker
@@ -19657,6 +20081,124 @@ mod tests {
     }
 
     /// Checks that forwarding retains content while removing source conversation delivery and quote state.
+    #[tokio::test]
+    async fn forwarded_edits_use_only_profile_names_and_store_the_transmitted_body() {
+        let (mut worker, _, _, _) = receipt_tests::worker();
+        let root = tempfile::tempdir().unwrap();
+        let store = whatsapp_rust::store::SqliteStore::open(
+            root.path().join("session.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let bot = Bot::builder().with_backend(store).build().await.unwrap();
+        worker.client = Some(bot.client());
+        for (token, phone, profile) in [
+            ("100001", "15550100001", Some("Ada")),
+            ("100002", "15550100002", None),
+        ] {
+            worker.lid_to_pn.insert(token.into(), phone.into());
+            let id = format!("{phone}@s.whatsapp.net");
+            worker.contacts.insert(
+                id.clone(),
+                Contact {
+                    id,
+                    full_name: Some("Private address book label".into()),
+                    first_name: None,
+                    push_name: profile.map(str::to_owned),
+                },
+            );
+        }
+        let mut context = wa::ContextInfo::default();
+        context.mentioned_jid = vec!["100009@lid".into()];
+        context.non_jid_mentions = Some(1);
+        for caption in [false, true] {
+            let old = "superseded @100009";
+            let new = "edited @100001 @100002 @all";
+            let expected = "edited @Ada @100002 @all";
+            let original = if caption {
+                let mut media = wa::message::ImageMessage::default();
+                media.caption = Some(old.into());
+                media.context_info = MessageField::some(context.clone());
+                let mut original = wa::Message::default();
+                original.image_message = MessageField::some(media);
+                original
+            } else {
+                wa::Message::text_with_context(old, context.clone())
+            };
+            let mut row = receipt_tests::own_message(if caption { "photo" } else { "words" }, 1);
+            let chat = row.chat.clone();
+            let id = row.id.clone();
+            row.content = classify(&original).unwrap();
+            let mut edited = row.content.clone();
+            match &mut edited {
+                Content::Text { text, .. } => *text = new.into(),
+                Content::Image { caption, .. } => *caption = Some(new.into()),
+                _ => unreachable!(),
+            }
+            assert!(worker.store_message(row, Some(original.encode_to_vec()), None));
+            let mentions = worker.mentions_of(&[
+                "100001@lid".into(),
+                "100002@lid".into(),
+                crate::mentions::ALL_ID.into(),
+            ]);
+            assert!(
+                worker
+                    .archive
+                    .set_edited_content(&chat, &id, &edited, &mentions)
+                    .unwrap()
+            );
+            let destination = "15550100003@s.whatsapp.net".to_owned();
+            let (sent, wire, _) = worker.forward_job(&chat, &id, &destination).unwrap();
+            let stored = worker
+                .archive
+                .message(&destination, &sent)
+                .unwrap()
+                .unwrap();
+            assert_eq!(Some(stored.content.clone()), classify(&wire));
+            assert_eq!(
+                stored.content.summary(),
+                if caption {
+                    format!("Photo: {expected}")
+                } else {
+                    expected.into()
+                }
+            );
+            assert!(stored.mentions.is_empty());
+            assert!(recorded_mention_ids(&wire).is_empty());
+            assert_eq!(
+                worker.archive.raw(&chat, &id).unwrap().unwrap(),
+                original.encode_to_vec()
+            );
+            assert_eq!(
+                worker.archive.message(&chat, &id).unwrap().unwrap().content,
+                edited
+            );
+        }
+    }
+
+    #[test]
+    fn forwarding_an_edit_drops_a_removed_link_preview_even_if_the_text_is_identical() {
+        let (worker, _, _, _) = receipt_tests::worker();
+        let mut original = wa::Message::text("look https://ex.com/a");
+        attach_preview(&mut original, "https://ex.com/a", &composed_preview());
+        let mut row = receipt_tests::own_message("edited-preview", 1);
+        row.content = Content::text("look https://ex.com/a");
+        row.edited = true;
+        row.thumbnail = thumbnail_of(&original);
+        let (mut wire, _) = outgoing_forward(&original, None, false);
+        assert!(worker.set_forward_body(&mut row, &original, &mut wire));
+        assert_eq!(classify(&wire), Some(row.content));
+        assert!(
+            wire.extended_text_message
+                .as_option()
+                .unwrap()
+                .title
+                .is_none()
+        );
+        assert!(row.thumbnail.is_none());
+        assert!(thumbnail_of(&wire).is_none());
+    }
+
     #[test]
     fn forwarded_rows_keep_content_but_reset_conversation_state() {
         let source = Message {
@@ -21140,7 +21682,9 @@ mod receipt_tests {
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let root =
             std::env::temp_dir().join(format!("zapfast-worker-test-{}-{n}", std::process::id()));
+        let journal_writes = Arc::new(crate::capture::JournalWrites::default());
         let worker = Worker {
+            after_commit: Default::default(),
             unlink_pending: false,
             backroom_ready: true,
             privacy_ready: true,
@@ -21171,9 +21715,14 @@ mod receipt_tests {
             archive: Archive::in_memory().expect("archive"),
             capture_root: root.join("external-capture"),
             capture: Some(
-                crate::capture::Capture::open(&root.join("external-capture"), "fixture")
-                    .expect("capture fixture"),
+                crate::capture::Capture::open_with_writes(
+                    &root.join("external-capture"),
+                    "fixture",
+                    journal_writes.clone(),
+                )
+                .expect("capture fixture"),
             ),
+            journal_writes,
             capture_gate: None,
             capture_media: None,
             capture_monitor: None,

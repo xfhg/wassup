@@ -36,7 +36,7 @@ impl AppDirs {
 
     /// Standard platform directories for the app.
     fn of(name: &str) -> Option<Self> {
-        let project = ProjectDirs::from("local", "", name)?;
+        let project = ProjectDirs::from("xfhg", "", name)?;
         let state = project
             .state_dir()
             .map(|path| path.to_path_buf())
@@ -420,15 +420,19 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn private_profile_and_runtime_do_not_share_zapfast_paths() {
+    fn private_profile_and_runtime_use_the_wassup_bundle_identifier() {
         let dirs = AppDirs::discover();
         let upstream = ProjectDirs::from("me", "paolino", "zapfast").unwrap();
         assert!(
             dirs.state
-                .ends_with("Library/Application Support/local.wassup")
+                .ends_with("Library/Application Support/xfhg.wassup")
         );
-        assert!(dirs.cache.ends_with("Library/Caches/local.wassup"));
-        assert!(dirs.runtime.ends_with("local.wassup.run"));
+        assert_eq!(dirs.config, dirs.state);
+        assert!(dirs.cache.ends_with("Library/Caches/xfhg.wassup"));
+        assert!(
+            dirs.runtime
+                .ends_with("Library/Application Support/xfhg.wassup.run")
+        );
         assert_ne!(dirs.state, upstream.data_local_dir());
         assert_ne!(dirs.cache, upstream.cache_dir());
     }

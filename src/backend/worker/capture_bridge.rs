@@ -258,11 +258,14 @@ impl Worker {
                 Ok(id)
             })();
             let root = self.capture_root.clone();
+            let writes = self.journal_writes.clone();
             let opened = match identity {
-                Ok(id) => tokio::task::spawn_blocking(move || Capture::open(&root, &id))
-                    .await
-                    .map_err(anyhow::Error::from)
-                    .and_then(|result| result),
+                Ok(id) => tokio::task::spawn_blocking(move || {
+                    Capture::open_with_writes(&root, &id, writes)
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result),
                 Err(error) => Err(error),
             };
             match opened {
@@ -403,6 +406,8 @@ mod tests {
     async fn paired_fixture(worker: &mut Worker, root: &Path) -> (Bot, Arc<CaptureGate>, Jid) {
         // A first pairing starts after the synthetic receipt account has unlinked.
         worker.archive.clear().unwrap();
+        worker.me_pn = None;
+        worker.me_lid = None;
         assert!(worker.prepare_capture_for_device(false).await);
         worker.capture_root = root.join("capture");
         let store =
@@ -531,9 +536,31 @@ mod tests {
                 .activate_paired_capture(Some(&"15550002@s.whatsapp.net".parse().unwrap()))
                 .await
         );
-        worker
-            .gated_whatsapp_event(worker.account_session, &gate, paired)
-            .await;
+        // A pairing callback following a burst of phone deletions must run outside
+        // their transaction. Its ownership and namespace records must be durable.
+        let (send, mut waiting) = mpsc::unbounded_channel();
+        send.send(RuntimeEvent::WhatsApp {
+            session: worker.account_session,
+            gate: gate.clone(),
+            event: paired,
+        })
+        .unwrap();
+        let prior = super::super::write_batching::deletion(&worker, "1@s.whatsapp.net", "prior");
+        assert!(
+            !worker.batchable_removal(&prior),
+            "a new owner is a durable boundary"
+        );
+        worker.runtime_events(prior, &mut waiting).await;
+        while let Ok(event) = waiting.try_recv() {
+            worker.runtime_events(event, &mut waiting).await;
+        }
+        assert!(
+            worker
+                .archive
+                .message_removed("1@s.whatsapp.net", "prior")
+                .unwrap()
+        );
+        assert!(!worker.archive.in_batch_for_test());
         assert!(gate.is_ready());
         assert!(worker.capture.is_some());
         assert!(worker.capture_media.is_some());

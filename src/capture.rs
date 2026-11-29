@@ -15,7 +15,7 @@ pub mod view;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -67,9 +67,98 @@ pub struct MediaJob {
 
 struct Inner {
     root: PathBuf,
+    writes: Arc<JournalWrites>,
     connection: Mutex<Connection>,
     status: Mutex<CaptureStatus>,
     key: storage::Key,
+}
+
+/// One backend's journal admission across every bot and capture namespace it opens.
+#[derive(Default)]
+pub(crate) struct JournalWrites {
+    state: Mutex<WriteState>,
+    drained: Condvar,
+}
+
+#[derive(Default)]
+struct WriteState {
+    inbound_closed: bool,
+    local_closed: bool,
+    active: usize,
+    failed_during_quit: bool,
+}
+
+impl JournalWrites {
+    #[cfg(test)]
+    pub(crate) fn active(&self) -> usize {
+        self.state.lock().unwrap().active
+    }
+
+    fn admit(self: &Arc<Self>, inbound: bool) -> Result<JournalWrite> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        anyhow::ensure!(
+            !state.local_closed && !(inbound && state.inbound_closed),
+            "Capture is stopping"
+        );
+        state.active += 1;
+        Ok(JournalWrite {
+            writes: self.clone(),
+            saved: false,
+        })
+    }
+
+    pub(crate) fn close_inbound(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .inbound_closed = true;
+    }
+
+    /// A queued user send may journal until its worker finishes or detaches.
+    pub(crate) fn close_local(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .local_closed = true;
+    }
+
+    pub(crate) fn wait(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let state = self
+            .drained
+            .wait_while(state, |state| state.active != 0)
+            .unwrap_or_else(|error| error.into_inner());
+        !state.failed_during_quit
+    }
+}
+
+/// Owned by the storage task, including after its caller cancels the SDK future.
+struct JournalWrite {
+    writes: Arc<JournalWrites>,
+    saved: bool,
+}
+
+impl JournalWrite {
+    fn run(mut self, write: impl FnOnce() -> Result<()>) -> Result<()> {
+        let result = write();
+        self.saved = result.is_ok();
+        result
+    }
+}
+
+impl Drop for JournalWrite {
+    fn drop(&mut self) {
+        let mut state = self
+            .writes
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.active -= 1;
+        state.failed_during_quit |= state.inbound_closed && !self.saved;
+        if state.active == 0 {
+            self.writes.drained.notify_all();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -88,6 +177,14 @@ impl Capture {
     /// `account` is a persistent random identity, never a reusable roster slot.
     /// Call on a worker, not the UI thread.
     pub fn open(root: &Path, account: &str) -> Result<Arc<Self>> {
+        Self::open_with_writes(root, account, Default::default())
+    }
+
+    pub(crate) fn open_with_writes(
+        root: &Path,
+        account: &str,
+        writes: Arc<JournalWrites>,
+    ) -> Result<Arc<Self>> {
         if account.is_empty() {
             bail!("Missing capture account identity");
         }
@@ -168,6 +265,7 @@ impl Capture {
         let capture = Arc::new(Self {
             inner: Arc::new(Inner {
                 root: root.clone(),
+                writes,
                 connection: Mutex::new(connection),
                 status: Mutex::new(CaptureStatus {
                     root,
@@ -207,7 +305,10 @@ impl Capture {
     }
 
     pub fn record_event(&self, event: CaptureEvent) -> Result<()> {
-        self.record_entries(&[(event, None)])
+        self.inner
+            .writes
+            .admit(false)?
+            .run(|| self.record_entries(&[(event, None)]))
     }
 
     /// Event-only recovery paths do not get the SDK's pre-ACK guarantee.
@@ -225,6 +326,13 @@ impl Capture {
 
     /// Preserve local attachment bytes before callers send or clear a cache.
     pub fn record_outgoing(&self, row: &crate::model::Message, raw: &[u8]) -> Result<()> {
+        self.inner
+            .writes
+            .admit(false)?
+            .run(|| self.record_outgoing_entry(row, raw))
+    }
+
+    fn record_outgoing_entry(&self, row: &crate::model::Message, raw: &[u8]) -> Result<()> {
         if !allowed_chat(&row.chat) {
             return Ok(());
         }
@@ -542,13 +650,14 @@ impl Capture {
 #[async_trait::async_trait]
 impl InboundDurabilityHook for Capture {
     async fn on_messages(&self, _client: Arc<Client>, batch: &[InboundMessage]) -> Result<()> {
+        let write = self.inner.writes.admit(true)?;
         let events = batch
             .iter()
             .filter_map(|item| incoming_event(&item.message, &item.info, "durable_inbound"))
             .map(|event| (event, None))
             .collect::<Vec<_>>();
         let capture = self.clone();
-        tokio::task::spawn_blocking(move || capture.record_entries(&events))
+        tokio::task::spawn_blocking(move || write.run(|| capture.record_entries(&events)))
             .await
             .context("Capture task failed")?
     }

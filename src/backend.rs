@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
@@ -298,6 +298,18 @@ pub struct SendTurn {
     pub gate: crate::model::UploadGate,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum DraftWrite {
+    Saved,
+    Failed,
+    Retired,
+}
+
+enum PendingDraft {
+    Writing(std::sync::mpsc::Receiver<DraftWrite>),
+    Failed,
+}
+
 #[derive(Debug)]
 pub enum Command {
     /// Reloads local chat placement and the chat list without reconnecting.
@@ -442,6 +454,15 @@ pub enum Command {
         chat: ChatId,
         text: String,
     },
+    /// Internal acknowledgement of the encrypted draft write, including storage failures.
+    WriteDraft {
+        chat: ChatId,
+        text: String,
+        ticket: u64,
+        stored: std::sync::mpsc::Sender<DraftWrite>,
+    },
+    /// The preceding user command reached its local capture or refusal before quit.
+    CaptureTurnFinished(std::sync::mpsc::Sender<()>),
     /// Marks a visible chat read and optionally sends receipts.
     MarkRead {
         chat: ChatId,
@@ -1110,7 +1131,9 @@ pub enum Command {
         full_name: Option<String>,
         first_name: Option<String>,
         to_phone: bool,
-        registered: Result<bool, String>,
+        /// The number WhatsApp has the account under, which can differ from `phone`; `None`
+        /// when the number is not on WhatsApp.
+        registered: Result<Option<String>, String>,
     },
     /// Downloads and sends a GIF as a short looping video.
     SendGif {
@@ -1528,6 +1551,12 @@ pub enum Event {
     Labels(Vec<crate::model::Label>),
     /// Unsent text stored for each chat, sent once at startup.
     Drafts(Vec<(ChatId, String)>),
+    /// Identifies a committed draft without returning private text to the interface.
+    DraftStored {
+        chat: ChatId,
+        ticket: u64,
+        digest: Option<[u8; 32]>,
+    },
     /// The starred messages of one chat, for the mark in the conversation.
     Stars {
         chat: ChatId,
@@ -2056,10 +2085,13 @@ pub use fastframe_shell::Waker;
 /// UI handle to the backend runtime.
 pub struct Backend {
     export_allowed: Arc<std::sync::Mutex<ExportPermission>>,
+    journal_writes: Arc<crate::capture::JournalWrites>,
+    last_capture_turn: std::cell::RefCell<Option<std::sync::mpsc::Receiver<()>>>,
     startup: Option<tokio::sync::oneshot::Sender<()>>,
     commands: mpsc::UnboundedSender<Command>,
     events: std::sync::mpsc::Receiver<Event>,
     thread: Option<std::thread::JoinHandle<()>>,
+    pending_drafts: std::cell::RefCell<std::collections::HashMap<ChatId, PendingDraft>>,
     offline: bool,
     #[cfg(any(test, feature = "demo"))]
     demo_commands: Option<std::sync::Mutex<Vec<Command>>>,
@@ -2067,6 +2099,13 @@ pub struct Backend {
     demo_events: Option<std::sync::mpsc::Sender<Event>>,
     #[cfg(any(test, feature = "demo"))]
     demo_waker: Waker,
+}
+
+/// The archive treats whitespace-only drafts as a clear.
+pub(crate) fn draft_digest(text: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let text = if text.trim().is_empty() { "" } else { text };
+    Sha256::digest(text.as_bytes()).into()
 }
 
 impl Backend {
@@ -2081,6 +2120,8 @@ impl Backend {
             .expect("unable to start the async runtime");
         let export_allowed = Arc::new(std::sync::Mutex::new(ExportPermission::default()));
         let worker_export_allowed = export_allowed.clone();
+        let journal_writes = Arc::new(crate::capture::JournalWrites::default());
+        let worker_journal_writes = journal_writes.clone();
         let worker_commands = command_tx.clone();
         let (startup, started) = tokio::sync::oneshot::channel();
         let thread = std::thread::Builder::new()
@@ -2096,6 +2137,7 @@ impl Backend {
                             waker,
                             recovering,
                             worker_export_allowed,
+                            worker_journal_writes,
                         )
                         .await;
                     }
@@ -2106,10 +2148,13 @@ impl Backend {
 
         Self {
             export_allowed,
+            journal_writes,
+            last_capture_turn: Default::default(),
             startup: Some(startup),
             commands: command_tx,
             events: event_rx,
             thread: Some(thread),
+            pending_drafts: Default::default(),
             offline: false,
             #[cfg(any(test, feature = "demo"))]
             demo_commands: None,
@@ -2127,10 +2172,13 @@ impl Backend {
         (
             Self {
                 export_allowed: Default::default(),
+                journal_writes: Default::default(),
+                last_capture_turn: Default::default(),
                 startup: None,
                 commands: command_tx,
                 events: event_rx,
                 thread: None,
+                pending_drafts: Default::default(),
                 offline: true,
                 #[cfg(any(test, feature = "demo"))]
                 demo_commands: None,
@@ -2184,6 +2232,20 @@ impl Backend {
 
     /// Queue runtime work, or handle local preview work in an offline demo.
     pub fn send(&self, command: Command) {
+        self.send_with_draft_ticket(command, 0);
+    }
+
+    pub(crate) fn save_draft(&self, chat: &str, text: &str, ticket: u64) {
+        self.send_with_draft_ticket(
+            Command::SaveDraft {
+                chat: chat.to_owned(),
+                text: text.to_owned(),
+            },
+            ticket,
+        );
+    }
+
+    fn send_with_draft_ticket(&self, command: Command, ticket: u64) {
         if let Command::SetChatExportAllowed(allowed) = &command {
             self.export_allowed
                 .lock()
@@ -2223,7 +2285,51 @@ impl Backend {
             }
             return;
         }
-        let _ = self.commands.send(command);
+        if self.thread.is_some()
+            && let Command::SaveDraft { chat, text } = command
+        {
+            let (stored, result) = std::sync::mpsc::channel();
+            let mut pending = self.pending_drafts.borrow_mut();
+            pending.retain(|_, draft| match draft {
+                PendingDraft::Failed => true,
+                PendingDraft::Writing(previous) => match previous.try_recv() {
+                    Ok(DraftWrite::Saved | DraftWrite::Retired) => false,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => true,
+                    _ => {
+                        *draft = PendingDraft::Failed;
+                        true
+                    }
+                },
+            });
+            pending.insert(chat.clone(), PendingDraft::Writing(result));
+            let _ = self.commands.send(Command::WriteDraft {
+                chat,
+                text,
+                ticket,
+                stored,
+            });
+        } else if self.thread.is_some()
+            && matches!(
+                command,
+                Command::SendText { .. }
+                    | Command::SendLocation { .. }
+                    | Command::ReplyInteractive { .. }
+                    | Command::CreatePoll { .. }
+                    | Command::Forward { .. }
+                    | Command::EditText { .. }
+                    | Command::Revoke { .. }
+            )
+        {
+            let (finished, result) = std::sync::mpsc::channel();
+            // The newest fence covers all preceding user sends on this FIFO. It
+            // does not wait for their network acknowledgements or later uploads.
+            self.last_capture_turn.replace(Some(result));
+            if self.commands.send(command).is_ok() {
+                let _ = self.commands.send(Command::CaptureTurnFinished(finished));
+            }
+        } else {
+            let _ = self.commands.send(command);
+        }
     }
 
     /// Wake an offline demo when its local preview worker finishes.
@@ -2268,15 +2374,78 @@ impl Backend {
         self.startup.take()
     }
 
-    pub fn shutdown(&mut self) {
+    pub fn request_shutdown(&mut self) {
+        self.journal_writes.close_inbound();
         self.export_allowed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .set(false);
         self.startup.take();
         self.send(Command::Shutdown);
+    }
+
+    /// Removal waits for all writes and network tasks to end before deleting the account.
+    pub fn shutdown(&mut self) {
+        self.request_shutdown();
+        self.settle_quit_writes();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        self.journal_writes.close_local();
+        self.journal_writes.wait();
+    }
+
+    /// Waits for admitted capture commits and a durable result or retirement for each draft.
+    pub fn settle_quit_writes(&mut self) -> bool {
+        let dispatched = self
+            .last_capture_turn
+            .get_mut()
+            .take()
+            .is_none_or(|turn| turn.recv().is_ok());
+        if !dispatched {
+            log::warn!("a queued local capture command could not be confirmed before quit");
+        }
+        let mut writes_safe = self.journal_writes.wait();
+        if !writes_safe {
+            log::warn!("a permanent archive write failed while quitting");
+        }
+        for (_, draft) in self.pending_drafts.get_mut().drain() {
+            let safe = match draft {
+                PendingDraft::Writing(stored) => {
+                    matches!(stored.recv(), Ok(DraftWrite::Saved | DraftWrite::Retired))
+                }
+                PendingDraft::Failed => false,
+            };
+            if !safe {
+                log::warn!("an encrypted draft could not be confirmed before quit");
+                writes_safe = false;
+            }
+        }
+        writes_safe && dispatched
+    }
+
+    /// Only accounts whose required writes settled can detach at the shared deadline.
+    pub fn wait_for_shutdown(&mut self, deadline: Instant, writes_safe: bool) -> bool {
+        let mut thread = self.thread.take();
+        if !writes_safe && let Some(thread) = thread.take() {
+            let _ = thread.join();
+        }
+        if writes_safe && let Some(thread) = &thread {
+            while !thread.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        // Earlier FIFO sends could enter the journal after the first drain.
+        // Close that final admission race before the runtime can be detached.
+        self.journal_writes.close_local();
+        let safe = self.journal_writes.wait() && writes_safe;
+        let Some(thread) = thread else {
+            return safe;
+        };
+        if safe && !thread.is_finished() {
+            log::warn!("an account was still stopping when Wassup quit");
+            return false;
+        }
+        thread.join().is_ok() && safe
     }
 }

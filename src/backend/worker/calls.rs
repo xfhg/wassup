@@ -197,8 +197,22 @@ impl Worker {
         update
     }
 
+    /// Publishes a missed call once and frees the slot when an offer outlives its ring.
+    fn expire_ring(&mut self) -> bool {
+        if let Some(update) = self
+            .call
+            .as_mut()
+            .and_then(|runtime| runtime.call.expire_ring(std::time::Instant::now()))
+        {
+            self.emit_call(update);
+            return true;
+        }
+        false
+    }
+
     /// Whether a call is already up, which every entry point refuses to double.
     pub(super) fn call_busy(&mut self) -> bool {
+        self.expire_ring();
         if self.call.is_some() {
             log::warn!("[CALL] refusing a new call: one is already up");
             return true;
@@ -457,12 +471,10 @@ impl Worker {
         video: bool,
     ) -> bool {
         account == &self.dirs.id
-            && self.call.as_ref().is_some_and(|runtime| {
-                let offer = runtime.call.update();
-                offer.phase == calls::CallPhase::Incoming
-                    && offer.generation == generation
-                    && offer.video == video
-            })
+            && self
+                .call
+                .as_ref()
+                .is_some_and(|runtime| runtime.call.matches_incoming_offer(generation, video))
     }
 
     pub(super) async fn answer_call(
@@ -471,7 +483,9 @@ impl Worker {
         generation: u64,
         video: bool,
     ) {
-        if !self.consented_offer(account, generation, video) {
+        // The heartbeat may not have fired since this offer expired. Consume only
+        // the displayed offer before discovering or opening any devices.
+        if !self.consented_offer(account, generation, video) || self.expire_ring() {
             return;
         }
         let Some(client) = self.client.clone() else {
@@ -947,6 +961,7 @@ impl Worker {
     /// The fresh list is also published when it changed, so a device that came or went shows up in
     /// the pickers without anyone pressing anything.
     pub(super) async fn reconcile_call(&mut self) {
+        self.expire_ring();
         if self
             .call
             .as_ref()
@@ -1455,6 +1470,74 @@ mod tests {
             Call::ringing("101@s.whatsapp.net".into(), Box::new(offer), video),
             None,
         )
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_accept_leaves_an_answered_call_running() {
+        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
+        let call = Call::test_answered(crate::calls::test_offers::GROUP);
+        let generation = call.generation();
+        let account = worker.dirs.id.clone();
+        worker.call = Some(CallRuntime::new(call, None));
+        assert!(!worker.consented_offer(&account, generation, false));
+        worker.answer_call(&account, generation, false).await;
+        assert_eq!(
+            worker.call.as_ref().unwrap().call.phase(),
+            calls::CallPhase::Accepted
+        );
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn an_expired_accept_frees_only_the_displayed_offer() {
+        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
+        let account = worker.dirs.id.clone();
+        let mut expired = incoming_test_call(false);
+        let old = expired.call.generation();
+        expired
+            .call
+            .rang_ago(calls::RING_LIMIT + std::time::Duration::from_secs(1));
+        worker.call = Some(expired);
+
+        worker.answer_call(&account, old, false).await;
+        assert!(worker.call.is_none());
+        let missed: Vec<_> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Call(update) => Some((update.generation, update.outcome)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(missed, [(old, Some(calls::CallOutcome::Missed))]);
+
+        worker.call = Some(incoming_test_call(true));
+        let replacement = worker.call.as_ref().unwrap().call.generation();
+        worker.answer_call(&account, old, false).await;
+        assert!(worker.call_busy());
+        assert!(worker.consented_offer(&account, replacement, true));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_lapsed_offer_frees_the_slot_on_heartbeat_or_before_a_busy_refusal() {
+        for heartbeat in [false, true] {
+            let (mut worker, events, _, _) = super::super::receipt_tests::worker();
+            let mut offer = incoming_test_call(false);
+            let generation = offer.call.generation();
+            offer
+                .call
+                .rang_ago(calls::RING_LIMIT + std::time::Duration::from_secs(1));
+            worker.call = Some(offer);
+            if heartbeat {
+                worker.reconcile_call().await;
+            }
+            assert!(!worker.call_busy());
+            assert!(worker.call.is_none());
+            let missed = events.try_iter().filter(|event| matches!(event,
+                Event::Call(update) if update.generation == generation && update.outcome == Some(calls::CallOutcome::Missed)
+            )).count();
+            assert_eq!(missed, 1);
+        }
     }
 
     #[tokio::test]

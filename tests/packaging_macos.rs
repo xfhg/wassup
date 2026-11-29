@@ -17,7 +17,7 @@ fn packaging(file: &str) -> String {
 #[test]
 fn the_bundle_carries_the_agent_that_starts_in_the_tray() {
     // This private fork must keep its app and login item separate from the upstream application.
-    let id = "local.wassup";
+    let id = "xfhg.wassup";
     assert!(packaging("Info.plist").contains(&format!("<string>{id}</string>")));
     assert_eq!(
         packaging("autostart.plist"),
@@ -46,5 +46,12 @@ fn signing_selection_rejects_missing_ambiguous_and_ad_hoc_identities() {
         output.status.success(),
         "synthetic signing selection checks failed: {}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn the_bundle_follows_the_gpu_that_drives_the_screen() {
+    assert!(
+        packaging("Info.plist").contains("<key>NSSupportsAutomaticGraphicsSwitching</key><true/>")
     );
 }

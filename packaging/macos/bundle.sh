@@ -16,6 +16,7 @@ version="$3"
 numeric_version="${version%%-*}"
 here="$(cd "$(dirname "$0")" && pwd)"
 signing_identity="$(python3 "$here/signing_identity.py")"
+identifier=xfhg.wassup
 
 if [[ "$(basename "$app")" != "Wassup.app" || -L "$app" ]]; then
     echo "Output must be a real Wassup.app directory, not a link." >&2
@@ -23,7 +24,7 @@ if [[ "$(basename "$app")" != "Wassup.app" || -L "$app" ]]; then
 fi
 if [[ -e "$app" ]]; then
     bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist" 2>/dev/null || true)
-    if [[ "$bundle_id" != "local.wassup" ]]; then
+    if [[ "$bundle_id" != "$identifier" ]]; then
         echo "Refusing to replace a bundle that is not Wassup." >&2
         exit 2
     fi
@@ -37,7 +38,6 @@ sed "s/__VERSION__/$numeric_version/g" "$here/Info.plist" > "$app/Contents/Info.
 
 # Starting in the tray at login: a login item cannot pass --start-hidden, so
 # SMAppService registers this agent from the bundle instead.
-identifier=local.wassup
 mkdir -p "$app/Contents/Library/LaunchAgents"
 cp "$here/autostart.plist" "$app/Contents/Library/LaunchAgents/$identifier.autostart.plist"
 

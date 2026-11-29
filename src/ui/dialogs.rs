@@ -132,27 +132,33 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::Forward { messages, .. } => forward(app, ui, &messages),
                 Dialog::JoinGroup => join_group(app, ui),
                 Dialog::JoinCallLink(url) => {
+                    use crate::i18n::gettext;
+                    let locale = app.locale;
                     let video = crate::safety::call_link(&url).is_some_and(|(_, video)| video);
-                    title(
-                        ui,
-                        app,
-                        if video {
-                            "Join video call?"
-                        } else {
-                            "Join voice call?"
-                        },
-                    );
+                    let heading = if video {
+                        gettext(locale, "Join video call?")
+                    } else {
+                        gettext(locale, "Join voice call?")
+                    };
+                    title(ui, app, &heading);
                     ui.label(&url);
                     ui.label(if video {
-                        "Joining uses your default microphone, speakers and camera."
+                        gettext(
+                            locale,
+                            "Joining uses your default microphone, speakers and camera.",
+                        )
                     } else {
-                        "Joining uses your default microphone and speakers."
+                        gettext(locale, "Joining uses your default microphone and speakers.")
                     });
                     ui.horizontal(|ui| {
-                        if theme::pill_button(ui, &app.palette, "Cancel", false).clicked() {
+                        if theme::pill_button(ui, &app.palette, &gettext(locale, "Cancel"), false)
+                            .clicked()
+                        {
                             app.actions.push(Action::CloseDialog);
                         }
-                        if theme::pill_button(ui, &app.palette, "Join", true).clicked() {
+                        if theme::pill_button(ui, &app.palette, &gettext(locale, "Join"), true)
+                            .clicked()
+                        {
                             app.actions.push(Action::ConfirmJoinCall(url));
                         }
                     });

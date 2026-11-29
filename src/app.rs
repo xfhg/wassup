@@ -888,6 +888,8 @@ pub struct App {
     /// its ringtone plays: notifications on, a sound chosen, and a chat that
     /// is not muted, archived or locked.
     call_rings: Option<u64>,
+    /// The displayed offer for which Accept has already been sent.
+    call_answering: Option<(AccountId, u64, bool)>,
     /// The ringback and ringtone, played on the default output in the real
     /// app and only tracked in tests and demos.
     call_tones: crate::call_tones::Tones,
@@ -1305,6 +1307,10 @@ fn cycled(active: usize, len: usize, step: i8) -> Option<usize> {
 
 /// How long a hidden start waits for a panel to show the tray item.
 const TRAY_WAIT: Duration = Duration::from_secs(30);
+
+/// How long quitting waits for the accounts' runtimes to finish their
+/// work and disconnect.
+const QUIT_WAIT: Duration = Duration::from_secs(10);
 
 const TRAY_SHOW: &str = "show";
 const TRAY_LOCK: &str = "lock";
@@ -1793,6 +1799,7 @@ impl App {
             call_fullscreen: false,
             call_notified: None,
             call_rings: None,
+            call_answering: None,
             call_tones: Default::default(),
             call_dismissed: None,
             call_cancel: None,
@@ -2862,6 +2869,7 @@ impl App {
     /// locked chat this discards the draft, because there is nothing left to
     /// send it to, and it clears `last_chat` so a restart does not reopen it.
     fn forget_chat(&mut self, id: &str) {
+        self.draft_storage.get_mut().forget(id);
         self.leave_chat(id);
         self.chats.retain(|chat| chat.id != id);
         self.conversations.remove(id);
@@ -3934,6 +3942,8 @@ impl App {
                 chats,
                 state,
             } => {
+                self.draft_storage.get_mut().forget(&from);
+                self.draft_storage.get_mut().forget(&to);
                 if self.call_account.as_ref() == Some(&self.account().id)
                     && let Some(call) = &mut self.call
                     && call.chat == from
@@ -4021,7 +4031,8 @@ impl App {
                 self.labels = labels;
                 self.prune_labels();
             }
-            Event::Drafts(drafts) => {
+            Event::Drafts(mut drafts) => {
+                self.draft_storage.get_mut().snapshot(&mut drafts);
                 // Unsent text stored by an earlier session. Text typed in
                 // this session wins over the stored copy.
                 for (chat, text) in drafts {
@@ -4042,6 +4053,13 @@ impl App {
                         self.drafts.entry(chat).or_insert(text);
                     }
                 }
+            }
+            Event::DraftStored {
+                chat,
+                ticket,
+                digest,
+            } => {
+                self.draft_storage.get_mut().complete(chat, ticket, digest);
             }
             Event::Stars { chat, ids } => {
                 self.stars.insert(chat, ids.into_iter().collect());
@@ -5151,7 +5169,11 @@ impl App {
                 if !crate::updates::ENABLED {
                     return;
                 }
-                let notice = crate::updates::Release { version, url };
+                let notice = crate::updates::Release {
+                    version,
+                    url,
+                    published_at: None,
+                };
                 if self.update.as_ref() != Some(&notice) {
                     self.toast(format!("Wassup {} is available", notice.version));
                 }
@@ -5481,6 +5503,7 @@ impl App {
                 }
                 // Unsent text belongs to the account that was unlinked.
                 self.drafts.clear();
+                *self.draft_storage.get_mut() = Default::default();
                 self.draft_mentions.clear();
                 self.attachment_drafts.clear();
                 if live {
@@ -5711,6 +5734,7 @@ impl App {
     /// one of its messages would otherwise refer to rows that are gone, and a
     /// pending edit would send `EditText` for a message that no longer exists.
     fn handle_chat_cleared(&mut self, id: &str, through: i64, live: bool) {
+        self.draft_storage.get_mut().forget(id);
         // A confirmation that is open for this chat is about messages that are
         // already gone: clearing again would take what arrived since.
         if matches!(&self.dialog, Some(Dialog::ConfirmClearChat(chat)) if chat == id) {
@@ -6246,13 +6270,6 @@ impl App {
 
     /// Mirrors a chat's draft into the encrypted archive, so unsent text
     /// survives a restart. An empty text clears the stored row.
-    fn store_draft(&self, chat: &str, text: &str) {
-        self.backend.send(Command::SaveDraft {
-            chat: chat.to_owned(),
-            text: text.to_owned(),
-        });
-    }
-
     fn motion_mut(&mut self, chat: &str, id: &str) -> Option<&mut crate::model::Motion> {
         match &mut self.conversations.get_mut(chat)?.message_mut(id)?.content {
             Content::Image { motion, .. } => motion.as_mut(),
@@ -7245,10 +7262,7 @@ impl App {
                     .get(&chat)
                     .is_none_or(|text| text.trim().is_empty())
             {
-                target.backend.send(Command::SaveDraft {
-                    chat: chat.clone(),
-                    text: caption.clone(),
-                });
+                target.store_draft(&chat, &caption);
                 target.drafts.insert(chat.clone(), caption);
                 target.draft_mentions.insert(chat, selected);
             }
@@ -12835,8 +12849,19 @@ impl App {
         if self.media_hold.take().is_some() {
             crate::media_pause::settle(Duration::from_secs(2));
         }
+        // Close admission on all accounts before waiting for drafts and capture writes. Once they
+        // settle, the remaining workers share one network shutdown deadline.
         for account in &mut self.accounts {
-            account.backend.shutdown();
+            account.backend.request_shutdown();
+        }
+        let writes: Vec<_> = self
+            .accounts
+            .iter_mut()
+            .map(|account| account.backend.settle_quit_writes())
+            .collect();
+        let deadline = Instant::now() + QUIT_WAIT;
+        for (account, writes_safe) in self.accounts.iter_mut().zip(writes) {
+            account.backend.wait_for_shutdown(deadline, writes_safe);
         }
         self.files.flush(fastframe_file::FLUSH_TIMEOUT);
     }
@@ -12847,6 +12872,9 @@ impl App {
         if let Some(chat) = self.open_chat.as_deref()
             && self.editing.is_none()
             && !self.is_untouched_prefill(chat, &self.composer)
+            && !(self.composer.trim().is_empty()
+                && !self.open_draft_priority
+                && self.draft_storage.borrow().awaits_first_read(chat))
         {
             self.store_draft(chat, &self.composer);
         }
@@ -20824,6 +20852,7 @@ mod tests {
         app.update = Some(crate::updates::Release {
             version: "99.0.0".into(),
             url: "https://example.invalid/releases/latest".into(),
+            published_at: None,
         });
         let installation = Installation {
             executable: PathBuf::from("/fixture/wassup"),
@@ -20978,6 +21007,129 @@ mod tests {
         app.handle_events();
         assert!(app.drafts.is_empty());
         assert!(app.composer.is_empty());
+    }
+
+    #[test]
+    fn unchanged_empty_and_restored_drafts_do_not_hold_quit() {
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let chat = "1@s.whatsapp.net";
+        app.open_chat = Some(chat.into());
+        app.flush_open_draft();
+        assert!(commands.try_recv().is_err());
+        app.apply_backend_event(Event::Drafts(vec![]), true);
+        app.flush_open_draft();
+        assert!(commands.try_recv().is_err());
+
+        let snapshot = || Event::Drafts(vec![(chat.into(), "saved reply".into())]);
+        app.apply_backend_event(snapshot(), true);
+        assert_eq!(app.composer, "saved reply");
+        app.flush_open_draft();
+        assert!(commands.try_recv().is_err());
+
+        app.composer.clear();
+        app.apply_backend_event(snapshot(), true);
+        assert!(
+            app.composer.is_empty(),
+            "a later read must not undo a clear"
+        );
+        app.flush_open_draft();
+        assert!(
+            matches!(commands.try_recv(), Ok(Command::SaveDraft { chat: id, text })
+            if id == chat && text.is_empty())
+        );
+        let ticket = app.draft_storage.borrow().pending_ticket(chat).unwrap();
+        app.apply_backend_event(
+            Event::DraftStored {
+                chat: chat.into(),
+                ticket,
+                digest: Some(crate::backend::draft_digest("")),
+            },
+            true,
+        );
+        app.flush_open_draft();
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn stale_archive_reads_and_failed_writes_cannot_suppress_draft_changes() {
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let chat = "2@s.whatsapp.net";
+        app.open_chat = Some(chat.into());
+        let snapshot = || Event::Drafts(vec![(chat.into(), "original".into())]);
+        app.apply_backend_event(snapshot(), true);
+        app.composer = "edited".into();
+        app.flush_open_draft();
+        let edited = app.draft_storage.borrow().pending_ticket(chat).unwrap();
+        app.apply_backend_event(snapshot(), true);
+        app.composer = "original".into();
+        app.flush_open_draft();
+        let original = app.draft_storage.borrow().pending_ticket(chat).unwrap();
+        let saves: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|command| match command {
+                Command::SaveDraft { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(saves, ["edited", "original"]);
+        for (ticket, digest) in [
+            (edited, Some(crate::backend::draft_digest("edited"))),
+            (original, None),
+        ] {
+            app.apply_backend_event(
+                Event::DraftStored {
+                    chat: chat.into(),
+                    ticket,
+                    digest,
+                },
+                true,
+            );
+        }
+        app.flush_open_draft();
+        assert!(
+            matches!(commands.try_recv(), Ok(Command::SaveDraft { text, .. }) if text == "original")
+        );
+    }
+
+    #[test]
+    fn forgotten_and_relinked_drafts_ignore_delayed_storage_confirmations() {
+        let mut app = app();
+        let (backend, _commands) = Backend::recording();
+        app.backend = backend;
+        let chat = "3@s.whatsapp.net";
+        app.store_draft(chat, "old");
+        let mut old = app.draft_storage.borrow().pending_ticket(chat).unwrap();
+        for transition in ["delete", "alias", "unlink"] {
+            match transition {
+                "delete" => app.forget_chat(chat),
+                "alias" => app.apply_backend_event(
+                    Event::BlocklistMapped {
+                        from: "310@lid".into(),
+                        to: chat.into(),
+                        chats: vec![],
+                        state: Default::default(),
+                    },
+                    true,
+                ),
+                _ => app.handle_link(LinkStatus::LoggedOut, true),
+            }
+            assert_eq!(app.draft_storage.borrow().pending_ticket(chat), None);
+            app.store_draft(chat, "next");
+            let next = app.draft_storage.borrow().pending_ticket(chat).unwrap();
+            app.apply_backend_event(
+                Event::DraftStored {
+                    chat: chat.into(),
+                    ticket: old,
+                    digest: Some(crate::backend::draft_digest("old")),
+                },
+                true,
+            );
+            assert_eq!(app.draft_storage.borrow().pending_ticket(chat), Some(next));
+            old = next;
+        }
     }
 
     #[test]

@@ -63,6 +63,11 @@ pub(super) struct EarlyEvents {
 }
 
 impl EarlyEvents {
+    pub(super) fn has_pending_for(&self, chat: &str) -> bool {
+        self.reads.iter().any(|read| read.chat == chat)
+            || self.reactions.iter().any(|reaction| reaction.chat == chat)
+    }
+
     /// Keeps the phone's read, or play, of a message we do not have yet.
     pub(super) fn wait_read(&mut self, chat: &str, id: &str, played: bool) {
         self.prune(Instant::now());

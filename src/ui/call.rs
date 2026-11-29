@@ -790,6 +790,7 @@ fn ringing(
             Color32::WHITE,
             &decline,
             palette,
+            true,
         )
         .clicked()
         {
@@ -803,6 +804,7 @@ fn ringing(
             palette.on_accent,
             &accept,
             palette,
+            !app.answering_displayed_offer(),
         )
         .clicked()
             && let Some(account) = app.call_account.clone()
@@ -1245,13 +1247,14 @@ fn answer(
     tint: Color32,
     label: &str,
     palette: &Palette,
+    enabled: bool,
 ) -> egui::Response {
     ui.allocate_ui_with_layout(
         vec2(CONTROL, CONTROL + 26.0),
         Layout::top_down(Align::Center),
         |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
-            let response = control(ui, icon, fill, tint, label, true);
+            let response = control(ui, icon, fill, tint, label, enabled);
             theme::text(ui, label, theme::medium(13.0), palette.secondary);
             response
         },

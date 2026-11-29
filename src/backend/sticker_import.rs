@@ -979,6 +979,29 @@ mod tests {
     }
 
     #[test]
+    fn oversized_deflated_sibling_rejects_the_whole_shared_pack() {
+        use std::io::Write;
+        let good = webp_bytes(tiny_png()).unwrap();
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let deflated: zip::write::FileOptions<'_, '_, ()> =
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        writer.start_file("good.webp", deflated).unwrap();
+        writer.write_all(&good).unwrap();
+        writer.start_file("bomb.webp", deflated).unwrap();
+        std::io::copy(
+            &mut std::io::repeat(0).take(MAX_ITEM as u64 + 1),
+            &mut writer,
+        )
+        .unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        assert!(bytes.len() < 64 * 1024);
+        let root = tempfile::tempdir().unwrap();
+        let pack = root.path().join("pack");
+        assert!(extract_whatsapp_pack(bytes, &[], None, "Pack", &pack).is_err());
+        assert!(!pack.exists());
+    }
+
+    #[test]
     fn forged_zip_size_and_encryption_flag_abort_before_publication() {
         let good = webp_bytes(tiny_png()).unwrap();
         let archive = archive_with(&[("first.webp", &good), ("second.webp", &good)]);

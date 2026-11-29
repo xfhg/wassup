@@ -47,6 +47,20 @@ impl App {
         self.call.as_ref().is_some_and(|call| call.phase.is_live())
     }
 
+    /// Whether Accept has already been sent for the offer on screen.
+    pub(crate) fn answering_displayed_offer(&self) -> bool {
+        self.call_answering
+            .as_ref()
+            .is_some_and(|(account, generation, video)| {
+                self.call_account.as_ref() == Some(account)
+                    && self.call.as_ref().is_some_and(|call| {
+                        call.phase == CallPhase::Incoming
+                            && call.generation == *generation
+                            && call.video == *video
+                    })
+            })
+    }
+
     /// Whether the full call screen is what the reader is looking at: a call
     /// the reader has not stepped away from. A ringing call is answered, not
     /// stepped away from, and a finished one is only saying how it ended.
@@ -303,6 +317,9 @@ impl App {
         if update.phase != CallPhase::Placing {
             self.call_placed = None;
         }
+        if update.phase != CallPhase::Incoming {
+            self.call_answering = None;
+        }
         // A call we announced that no longer rings was picked up or given up:
         // its notification goes, and only its own.
         if update.phase != CallPhase::Incoming && self.call_notified == Some(update.generation) {
@@ -448,6 +465,7 @@ impl App {
             }
         }
         self.call_account = None;
+        self.call_answering = None;
         self.call_surface_until = None;
         self.call_placed = None;
         self.call_rings = None;
@@ -704,12 +722,14 @@ impl App {
                 video,
             } => {
                 if self.call_account.as_ref() == Some(&account)
+                    && !self.answering_displayed_offer()
                     && self.call.as_ref().is_some_and(|call| {
                         call.phase == CallPhase::Incoming
                             && call.generation == generation
                             && call.video == video
                     })
                 {
+                    self.call_answering = Some((account.clone(), generation, video));
                     self.send_call_command(Command::AnswerCall {
                         account,
                         generation,
@@ -1088,6 +1108,70 @@ mod tests {
             app.toasts
                 .iter()
                 .any(|toast| toast.message == crate::calls::CALL_LINKS_OFF)
+        );
+    }
+
+    #[test]
+    fn accept_is_sent_once_per_displayed_offer() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, mut commands) = app(directory.path());
+        let ctx = egui::Context::default();
+        let account = app.account().id.clone();
+        for generation in [1, 2] {
+            app.handle_call_update(update(generation, CallPhase::Incoming));
+            assert!(!app.answering_displayed_offer());
+            for _ in 0..2 {
+                app.apply(
+                    Action::AnswerCall {
+                        account: account.clone(),
+                        generation,
+                        video: false,
+                    },
+                    &ctx,
+                );
+                assert!(app.answering_displayed_offer());
+            }
+            let answers: Vec<_> = sent(&mut commands)
+                .into_iter()
+                .filter_map(|cmd| match cmd {
+                    Command::AnswerCall {
+                        account,
+                        generation,
+                        video,
+                    } => Some((account, generation, video)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(answers, [(account.clone(), generation, false)]);
+            app.handle_call_update(update(generation, CallPhase::Ended));
+            assert!(!app.answering_displayed_offer());
+        }
+    }
+
+    #[test]
+    fn switching_accounts_dismisses_the_call_link_confirmation() {
+        let _on = crate::calls::override_group_calls(true);
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, mut first) = app(directory.path());
+        let mut second = second_account(&mut app);
+        let ctx = egui::Context::default();
+        let voice = "https://call.whatsapp.com/voice/AbCdEf1234567890";
+        app.apply(Action::OpenUrl(voice.into()), &ctx);
+        app.apply(Action::SwitchAccount(AccountId::parse("2").unwrap()), &ctx);
+        app.apply(Action::ConfirmJoinCall(voice.into()), &ctx);
+        for commands in [&mut first, &mut second] {
+            assert!(
+                sent(commands)
+                    .iter()
+                    .all(|command| !matches!(command, Command::JoinCallLink { .. }))
+            );
+        }
+        app.apply(Action::OpenUrl(voice.into()), &ctx);
+        app.apply(Action::ConfirmJoinCall(voice.into()), &ctx);
+        assert!(
+            sent(&mut second)
+                .iter()
+                .any(|command| matches!(command, Command::JoinCallLink { video: false, .. }))
         );
     }
 

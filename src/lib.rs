@@ -22,6 +22,8 @@ pub mod call_tones;
 pub mod calls;
 pub mod camera;
 pub mod capture;
+#[cfg(target_os = "linux")]
+pub mod clipboard;
 #[cfg(any(test, feature = "demo"))]
 pub mod demo;
 pub mod diagnostics;

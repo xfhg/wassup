@@ -144,6 +144,16 @@ mod tests {
             .build()
     }
 
+    fn offline_message(chat: &str, sender: &str, id: &str) -> InboundMessage {
+        let mut item = message(id);
+        let info = Arc::make_mut(&mut item.info);
+        info.is_offline = true;
+        info.source.chat = chat.parse().unwrap();
+        info.source.sender = sender.parse().unwrap();
+        info.source.is_group = chat.ends_with("@g.us");
+        item
+    }
+
     async fn bot(root: &std::path::Path, gate: Arc<CaptureGate>) -> Bot {
         let store = SqliteStore::open(root.join("session.db").to_str().unwrap())
             .await
@@ -188,6 +198,183 @@ mod tests {
         assert_eq!(capture.saved_messages(None, 10).unwrap().messages.len(), 2);
         assert!(gate.belongs_to(7));
         assert!(!gate.belongs_to(8));
+    }
+
+    #[tokio::test]
+    async fn quit_drains_a_cancelled_sdk_hook_and_closes_replacement_admission() {
+        use crate::backend::Backend;
+        let temporary = tempfile::tempdir().unwrap();
+        let (mut backend, _) = Backend::detached();
+        let writes = backend.journal_writes.clone();
+        let capture_root = temporary.path().join("capture");
+        let original =
+            Capture::open_with_writes(&capture_root, "original", writes.clone()).unwrap();
+        let gate = Arc::new(CaptureGate::new(1));
+        let bot = bot(temporary.path(), gate.clone()).await;
+        assert!(gate.ready(original.clone()));
+        let db = rusqlite::Connection::open(original.root().join("journal.sqlite3")).unwrap();
+        let db = crate::archive::encryption::unlock(db, original.key()).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let batch = [message("in-flight")];
+        let mut hook = Box::pin(gate.on_messages(bot.client(), &batch));
+        tokio::select! {
+            biased;
+            _ = &mut hook => panic!("the journal is locked"),
+            () = std::future::ready(()) => {}
+        }
+        backend.request_shutdown();
+        gate.retire();
+        drop(hook);
+        assert_eq!(
+            writes.active(),
+            1,
+            "cancellation must leave the blocking write admitted"
+        );
+        let replacement = Capture::open_with_writes(&capture_root, "replacement", writes).unwrap();
+        let newer = CaptureGate::new(2);
+        assert!(newer.ready(replacement.clone()));
+        assert!(
+            newer
+                .on_messages(bot.client(), &[message("late")])
+                .await
+                .is_err()
+        );
+        let (started, ready) = std::sync::mpsc::channel();
+        let (report, done) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            let safe = backend.settle_quit_writes();
+            report
+                .send(backend.wait_for_shutdown(std::time::Instant::now(), safe))
+                .unwrap();
+        });
+        ready.recv().unwrap();
+        assert_eq!(
+            done.recv_timeout(Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        );
+        db.execute_batch("COMMIT").unwrap();
+        assert!(done.recv().unwrap());
+        waiter.join().unwrap();
+        drop(original);
+        let reopened = Capture::open(&capture_root, "original").unwrap();
+        let rows = reopened.saved_messages(None, 10).unwrap().messages;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].message_id, "in-flight");
+        assert!(
+            replacement
+                .saved_messages(None, 10)
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_offline_hooks_preserve_chat_identity_and_fail_closed_on_retirement() {
+        const DIRECT: &str = "15550001@s.whatsapp.net";
+        const GROUP: &str = "12345678@g.us";
+        let root = tempfile::tempdir().unwrap();
+        let capture_root = root.path().join("capture");
+        let capture = Capture::open(&capture_root, "original").unwrap();
+        let gate = Arc::new(CaptureGate::new(1));
+        let bot = bot(root.path(), gate.clone()).await;
+        let client = bot.client();
+        let hook: &dyn InboundDurabilityHook = gate.as_ref();
+        assert!(gate.ready(capture.clone()));
+        let direct = [offline_message(DIRECT, DIRECT, "shared-id")];
+        let group = [offline_message(GROUP, DIRECT, "shared-id")];
+
+        // Hold both callbacks inside the real journal write until the bot has
+        // retired. Its writes can finish only in the original account's journal.
+        let db = rusqlite::Connection::open(capture.root().join("journal.sqlite3")).unwrap();
+        let db = crate::archive::encryption::unlock(db, capture.key()).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut writing = std::pin::pin!(async {
+            tokio::join!(
+                hook.on_messages(client.clone(), &direct),
+                hook.on_messages(client.clone(), &group)
+            )
+        });
+        tokio::select! {
+            biased;
+            _ = &mut writing => panic!("the journal is still write-locked"),
+            () = std::future::ready(()) => {}
+        }
+        gate.retire();
+        db.execute_batch("COMMIT").unwrap();
+        let (first, second) = writing.await;
+        assert!(first.is_err() && second.is_err());
+
+        let rows = capture.saved_messages(None, 10).unwrap().messages;
+        let identities: std::collections::BTreeSet<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.chat.as_str(),
+                    row.sender.as_str(),
+                    row.message_id.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            identities,
+            [(DIRECT, DIRECT, "shared-id"), (GROUP, DIRECT, "shared-id")].into()
+        );
+        assert_eq!(rows.len(), 2);
+        let replacement = Capture::open(&capture_root, "replacement").unwrap();
+        assert!(!gate.ready(replacement.clone()));
+        assert!(
+            replacement
+                .saved_messages(None, 10)
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+
+        // A fresh bot for the original account may replay both failed callbacks.
+        let retry = Arc::new(CaptureGate::new(2));
+        let retry_dir = tempfile::tempdir().unwrap();
+        let retry_bot = self::bot(retry_dir.path(), retry.clone()).await;
+        assert!(retry.ready(capture.clone()));
+        let (first, second) = tokio::join!(
+            retry.on_messages(retry_bot.client(), &direct),
+            retry.on_messages(retry_bot.client(), &group)
+        );
+        first.unwrap();
+        second.unwrap();
+        assert_eq!(capture.saved_messages(None, 10).unwrap().messages.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_offline_hook_error_rolls_back_its_chat_batch_and_allows_redelivery() {
+        const DIRECT: &str = "15550001@s.whatsapp.net";
+        const GROUP: &str = "12345678@g.us";
+        let root = tempfile::tempdir().unwrap();
+        let gate = Arc::new(CaptureGate::new(1));
+        let bot = bot(root.path(), gate.clone()).await;
+        let capture = Capture::open(&root.path().join("capture"), "original").unwrap();
+        assert!(gate.ready(capture.clone()));
+        let db = rusqlite::Connection::open(capture.root().join("journal.sqlite3")).unwrap();
+        let db = crate::archive::encryption::unlock(db, capture.key()).unwrap();
+        db.execute_batch("CREATE TRIGGER reject_group BEFORE INSERT ON events WHEN NEW.chat='12345678@g.us' BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END").unwrap();
+        let batch = [
+            offline_message(DIRECT, DIRECT, "one"),
+            offline_message(GROUP, DIRECT, "two"),
+        ];
+        assert!(gate.on_messages(bot.client(), &batch).await.is_err());
+        assert!(capture.status().paused);
+        assert!(
+            capture
+                .saved_messages(None, 10)
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+        db.execute_batch("DROP TRIGGER reject_group").unwrap();
+        gate.on_messages(bot.client(), &batch).await.unwrap();
+        assert_eq!(capture.saved_messages(None, 10).unwrap().messages.len(), 2);
+        assert!(!capture.status().paused);
     }
 
     #[tokio::test]

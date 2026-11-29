@@ -38,6 +38,10 @@ impl Archive {
         Ok(())
     }
 
+    pub(crate) fn set_draft_durable(&self, chat: &str, text: &str, at: i64) -> Result<()> {
+        self.with_durable_write(|| self.set_draft(chat, text, at))
+    }
+
     /// Drops the draft for a chat, for example once its text is sent.
     pub fn clear_draft(&self, chat: &str) -> Result<()> {
         self.connection

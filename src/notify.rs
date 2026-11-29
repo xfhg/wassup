@@ -463,21 +463,8 @@ pub fn lines(
     (title, body)
 }
 
-/// The bundle identifier packaging/macos gives the app.
-const MACOS_BUNDLE_ID: &str = "local.wassup";
-
-/// The identity notifications are sent under. macOS refuses a client whose
-/// identity is not the running bundle's before it asks for permission, so a
-/// mismatch leaves the app out of Notification Center: no banners, no sound,
-/// and no Dock badge. Elsewhere it is the app id the desktop entry and the
-/// Windows shortcuts use.
-fn notification_app_id() -> &'static str {
-    if cfg!(target_os = "macos") {
-        MACOS_BUNDLE_ID
-    } else {
-        "local.wassup"
-    }
-}
+/// Desktop notification identity. macOS requires the running bundle to match.
+const NOTIFICATION_APP_ID: &str = "xfhg.wassup";
 
 #[cfg(not(target_os = "macos"))]
 /// Fastframe owns the platform adapters and one bounded native worker. This
@@ -503,7 +490,7 @@ fn deliver(
     }
     let client = match CLIENT.get_or_init(|| {
         Client::new(
-            App::new(notification_app_id(), "Wassup")
+            App::new(NOTIFICATION_APP_ID, "Wassup")
                 .desktop_entry("wassup")
                 .icon("wassup")
                 // Wassup's green, the theme's accent, behind the logo on
@@ -591,9 +578,7 @@ mod tests {
             .strip_prefix("<string>")
             .and_then(|rest| rest.split_once("</string>"))
             .map(|(value, _)| value);
-        assert_eq!(value, Some(super::MACOS_BUNDLE_ID));
-        #[cfg(target_os = "macos")]
-        assert_eq!(super::notification_app_id(), super::MACOS_BUNDLE_ID);
+        assert_eq!(value, Some(super::NOTIFICATION_APP_ID));
     }
 
     #[test]

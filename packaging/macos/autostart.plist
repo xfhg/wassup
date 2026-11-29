@@ -3,13 +3,13 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>local.wassup.autostart</string>
+    <string>xfhg.wassup.autostart</string>
     <key>ProgramArguments</key>
     <array>
         <string>/usr/bin/open</string>
         <string>-g</string>
         <string>-b</string>
-        <string>local.wassup</string>
+        <string>xfhg.wassup</string>
         <string>--args</string>
         <string>--start-hidden</string>
     </array>

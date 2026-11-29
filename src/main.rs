@@ -201,6 +201,10 @@ fn main() -> eframe::Result<()> {
 }
 
 fn run() -> eframe::Result<()> {
+    // A launcher can pass an inherited Wayland connection that differs from
+    // WAYLAND_DISPLAY. Record this before winit consumes WAYLAND_SOCKET.
+    #[cfg(target_os = "linux")]
+    let reconnectable_display = std::env::var_os("WAYLAND_SOCKET").is_none();
     // This private build never executes an upstream update helper.
     let cli = Cli::parse();
     let discovered = paths::AppDirs::discover();
@@ -456,11 +460,16 @@ fn run() -> eframe::Result<()> {
                     let mut app = lease.take(&cc.egui_ctx);
                     app.attach(&cc.egui_ctx);
                     #[cfg(target_os = "linux")]
-                    app.attach_clipboard(
-                        raw_window_handle::HasDisplayHandle::display_handle(cc)
-                            .ok()
-                            .map(|display| display.as_raw()),
-                    );
+                    {
+                        use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+                        let display = cc.display_handle().ok().map(|display| display.as_raw());
+                        app.attach_clipboard(display);
+                        if reconnectable_display
+                            && matches!(display, Some(RawDisplayHandle::Wayland(_)))
+                        {
+                            cc.egui_ctx.add_plugin(zapfast::clipboard::CopyText);
+                        }
+                    }
                     // Registered here rather than in `attach`, which headless
                     // tests call too: they must never start a browser.
                     #[cfg(all(unix, not(target_os = "macos")))]

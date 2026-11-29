@@ -549,11 +549,15 @@ fn decode_file(
         match voice::decode_limited(&bytes, limit, cancelled) {
             Ok(samples) => return Ok(samples),
             Err(error) if error == voice::TOO_LONG || cancelled() => return Err(error),
-            Err(_) => reader.rewind().map_err(|e| e.to_string())?,
+            Err(_) => {}
         }
     }
+    // Sniffing may read ahead. Use the same open file from the start and give
+    // the decoder its length, so it can seek to a trailing M4A index.
+    let mut file = reader.into_inner();
+    file.rewind().map_err(|e| e.to_string())?;
     let decoder =
-        rodio::Decoder::new(reader).map_err(|e| format!("Could not decode the audio: {e}"))?;
+        rodio::Decoder::try_from(file).map_err(|e| format!("Could not decode the audio: {e}"))?;
     let channels = decoder.channels().get();
     let rate = decoder.sample_rate().get();
     collect_audio(decoder, channels, rate, limit, cancelled)
@@ -1458,6 +1462,40 @@ mod tests {
         assert_eq!(
             collect_audio(stereo.into_iter(), 2, 24_000, 200, &|| false).unwrap(),
             vec![0.5; 200]
+        );
+    }
+
+    #[test]
+    fn trailing_m4a_index_decodes_with_the_same_playback_limit() {
+        let path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/audio/index-at-end.m4a"
+        ));
+        let bytes = std::fs::read(path).unwrap();
+        let atom = |name: &[u8]| bytes.windows(4).position(|window| window == name).unwrap();
+        assert!(atom(b"moov") > atom(b"mdat"));
+        let samples = decode_file(path, voice::RATE as usize, &|| false).unwrap();
+        let seconds = samples.len() as f64 / f64::from(voice::RATE);
+        assert!((0.4..0.7).contains(&seconds));
+        assert!(samples.iter().any(|sample| sample.abs() > 0.05));
+        assert_eq!(
+            decode_file(path, samples.len() - 1, &|| false).unwrap_err(),
+            voice::TOO_LONG
+        );
+    }
+
+    #[test]
+    fn low_rate_audio_is_limited_after_resampling() {
+        // Eight 8 kHz stereo frames expand to 48 mono samples.
+        assert_eq!(
+            collect_audio([1.0; 16].into_iter(), 2, 8_000, 48, &|| false)
+                .unwrap()
+                .len(),
+            48
+        );
+        assert_eq!(
+            collect_audio([1.0; 16].into_iter(), 2, 8_000, 47, &|| false).unwrap_err(),
+            voice::TOO_LONG
         );
     }
 

@@ -66,7 +66,7 @@ define_class!(
 fn notification_center() -> Option<Retained<UNUserNotificationCenter>> {
     // currentNotificationCenter raises an Objective-C exception for an unbundled process.
     let bundle = NSBundle::mainBundle();
-    if bundle.bundleIdentifier()?.to_string() != super::notification_app_id()
+    if bundle.bundleIdentifier()?.to_string() != super::NOTIFICATION_APP_ID
         || bundle.bundleURL().pathExtension()?.to_string() != "app"
     {
         return None;

@@ -46,6 +46,43 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn opens_device_and_signal_sender_chain_written_by_previous_sdk() {
+        use whatsapp_rust::wacore::libsignal::protocol::SessionRecord;
+        use whatsapp_rust::wacore::store::traits::{DeviceStore, SignalStore};
+
+        // Created offline with e634d24's SqliteStore, two synthetic devices and a
+        // v3 Signal session. Start with that SDK's actual schema and serialized keys.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.db");
+        std::fs::write(
+            &path,
+            include_bytes!("../../../tests/fixtures/legacy-device-e634d24.fixture"),
+        )
+        .unwrap();
+        let address = "15550101001.1";
+        for _ in 0..2 {
+            let store = open(&path).await.unwrap();
+            let device = store.load().await.unwrap().unwrap();
+            assert_eq!(device.pn.unwrap().user.as_str(), "15550101000");
+            assert_eq!(device.registration_id, 1234);
+            assert_eq!(device.push_name, "Synthetic previous SDK");
+            let bytes = store.get_session(address).await.unwrap().unwrap();
+            let record = SessionRecord::deserialize(&bytes).unwrap();
+            assert_eq!(record.remote_registration_id().unwrap(), 4321);
+            assert_eq!(record.local_registration_id().unwrap(), 1234);
+            let state = record.session_state().unwrap();
+            assert_eq!(state.session_version().unwrap(), 3);
+            let chain = state.get_sender_chain_key().unwrap();
+            assert_eq!(chain.index(), 23);
+            assert_eq!(chain.key(), &[17; 32]);
+            store
+                .put_session(address, &record.serialize().unwrap())
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn library_migration_keeps_legacy_writes_working() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.db");

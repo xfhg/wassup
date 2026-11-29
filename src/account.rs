@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use crate::app::{AttachmentDraft, ComposerMention, Conversation};
-use crate::backend::{Backend, LinkStatus, Waker};
+use crate::backend::{Backend, LinkStatus, Waker, draft_digest};
 use crate::model::{
     AccountId, Chat, ChatActivity, ChatFilter, ChatId, Contact, Label, Message, PollDraft,
     StickerPack,
@@ -70,6 +70,7 @@ pub struct Account {
     pub(crate) prefetch_sent: Option<(bool, Option<ChatId>)>,
     pub scroll_chat_into_view: Option<ChatId>,
     pub drafts: HashMap<ChatId, String>,
+    pub(crate) draft_storage: RefCell<DraftStorage>,
     /// Whether the open chat had a draft when opened. Keep its list priority
     /// stable while the reader types, clears, or sends that draft.
     pub(crate) open_draft_priority: bool,
@@ -191,7 +192,83 @@ pub struct Account {
     pub new_call_search: String,
 }
 
+/// Parked text may still be queued for writing. Only a successful archive
+/// read or encrypted write establishes that a draft will survive a restart.
+#[derive(Default)]
+pub(crate) struct DraftStorage {
+    read: bool,
+    stored: HashMap<ChatId, Option<[u8; 32]>>,
+    pending: HashMap<ChatId, u64>,
+}
+
+impl DraftStorage {
+    /// Keep the full archive baseline, but restore a composer only when this
+    /// read supplies new text. An old snapshot cannot refill a cleared field.
+    pub(crate) fn snapshot(&mut self, drafts: &mut Vec<(ChatId, String)>) {
+        self.read = true;
+        let stored: HashMap<_, _> = drafts
+            .iter()
+            .map(|(chat, text)| (chat.clone(), Some(draft_digest(text))))
+            .collect();
+        drafts.retain(|(chat, _)| {
+            !self.pending.contains_key(chat) && self.stored.get(chat) != stored.get(chat)
+        });
+        self.stored = stored;
+    }
+
+    fn submit(&mut self, chat: &str, text: &str) -> Option<u64> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
+        // A snapshot can arrive while newer changes are queued. Compare
+        // against storage only when the last write for this chat has answered.
+        if !self.pending.contains_key(chat) {
+            let unchanged = match self.stored.get(chat) {
+                Some(Some(stored)) => *stored == draft_digest(text),
+                Some(None) => false,
+                None => self.read && text.trim().is_empty(),
+            };
+            if unchanged {
+                return None;
+            }
+        }
+        let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
+        self.pending.insert(chat.to_owned(), ticket);
+        Some(ticket)
+    }
+
+    pub(crate) fn awaits_first_read(&self, chat: &str) -> bool {
+        !self.read && !self.stored.contains_key(chat) && !self.pending.contains_key(chat)
+    }
+
+    pub(crate) fn pending_ticket(&self, chat: &str) -> Option<u64> {
+        self.pending.get(chat).copied()
+    }
+
+    pub(crate) fn complete(&mut self, chat: ChatId, ticket: u64, digest: Option<[u8; 32]>) {
+        if self.pending_ticket(&chat) != Some(ticket) {
+            return;
+        }
+        self.pending.remove(&chat);
+        if self.read && digest == Some(draft_digest("")) {
+            self.stored.remove(&chat);
+        } else {
+            self.stored.insert(chat, digest);
+        }
+    }
+
+    pub(crate) fn forget(&mut self, chat: &str) {
+        self.pending.remove(chat);
+        self.stored.insert(chat.to_owned(), None);
+    }
+}
+
 impl Account {
+    pub(crate) fn store_draft(&self, chat: &str, text: &str) {
+        if let Some(ticket) = self.draft_storage.borrow_mut().submit(chat, text) {
+            self.backend.save_draft(chat, text, ticket);
+        }
+    }
+
     /// Creates isolated chat, draft and backend state for one linked account.
     pub fn new(
         id: AccountId,
@@ -257,6 +334,7 @@ impl Account {
             prefetch_sent: None,
             scroll_chat_into_view: None,
             drafts: HashMap::new(),
+            draft_storage: RefCell::default(),
             open_draft_priority: false,
             storage_stats: None,
             storage_token: 0,

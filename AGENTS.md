@@ -1,8 +1,12 @@
 # Wassup private fork instructions
 
-This checkout is a private fork for the owner, based on upstream version 0.21.1,
-with selected runtime updates through `421d194`. Imported commits: `562a438`,
-`d51effb`, `d85f731`, `d58039c`, `2bab073`, `63f09e2`, and `421d194`. Keep
+This checkout is a private fork for the owner, based on upstream version 0.21.1.
+The first selective import ended at `421d194` and included `562a438`, `d51effb`,
+`d85f731`, `d58039c`, `2bab073`, `63f09e2`, and `421d194`. The next
+upstream comparison covered `421d194..7eaa95c`, including the runtime changes
+after ZapFast 0.21.3. Wassup forwards mentions using WhatsApp profile names
+only, retains its 15-minute audio limit, and commits account lifecycle changes
+outside history batches. Use `7eaa95c` as the next comparison point. Keep
 excluded packaging, workflows, documentation site, and language additions out
 of future runtime updates. The owner explicitly authorizes receipt-time capture
 of their direct and group messages, sent-message revisions, and ordinary attachments into a separate
