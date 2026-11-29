@@ -24,29 +24,6 @@ Deleted and exports show only known, unlocked chats.
 **Backups need both `~/Wassup` and its Keychain keys.** Recovery-key export is
 not available yet. This is an unofficial client and can risk account suspension.
 
-## Privacy controls
-
-Changing or removing the Locked chats code requires the current code in Settings.
-Forgotten app-password recovery unlinks every account and resumes unfinished cleanup
-after a restart. The permanent capture archive and user-created sticker packs survive
-relinking. The replacement phone starts with its own Recent and Favorite stickers.
-If a saved account's identity cannot be verified, Wassup keeps its private history
-closed until you restore its matching session or explicitly unlink that slot.
-
-On macOS, locking Wassup cancels private banners still waiting for submission.
-On Linux and Windows, setting an app password gives message and call notifications
-generic text and removes sender pictures.
-
-Opening a call link shows the destination, call mode and devices before you join.
-Wassup fetches a link preview after you edit externally supplied message text.
-Optional previews are suppressed on proxy routes that cannot enforce the private
-network restriction. Proxy credentials require a literal loopback IP address.
-Use a local tunnel if an upstream proxy needs credentials.
-
-Clipboard files are copied for review. A GIF sends the cached MP4 used for its preview.
-In-app audio playback supports up to 15 minutes at 48 kHz mono. Longer downloaded
-files remain available. Completed plaintext exports remain in the location you chose.
-
 ## Build
 
 Apple Silicon macOS requires the pinned [Rust toolchain](rust-toolchain.toml),
