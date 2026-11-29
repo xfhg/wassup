@@ -200,6 +200,10 @@ pub fn has_media(raw: &[u8]) -> bool {
         .is_some()
 }
 
+fn descriptor_digest(message: &wa::Message) -> Option<[u8; 32]> {
+    descriptor(message)?.media.file_sha256()?.try_into().ok()
+}
+
 fn descriptor(message: &wa::Message) -> Option<Descriptor> {
     if message.is_view_once() {
         return None;
@@ -464,11 +468,33 @@ fn process_running(_: u32) -> bool {
 
 /// Call on a blocking task, before uploading/sending an ordinary attachment.
 /// The returned file is owned by the capture archive and survives source edits.
+#[cfg(test)]
 pub fn copy_outgoing(capture: &Capture, source: &Path) -> Result<PathBuf> {
     copy_to(capture.root(), capture.key(), source)
 }
 
+#[cfg(test)]
 fn copy_to(root: &Path, key: &[u8; 32], source: &Path) -> Result<PathBuf> {
+    copy_matching(root, key, source, None)?.context("Missing fixture attachment")
+}
+
+pub(super) fn copy_verified_outgoing(
+    capture: &Capture,
+    source: &Path,
+    message: &wa::Message,
+) -> Result<Option<PathBuf>> {
+    let Some(digest) = descriptor_digest(message) else {
+        return Ok(None);
+    };
+    copy_matching(capture.root(), capture.key(), source, Some(digest))
+}
+
+fn copy_matching(
+    root: &Path,
+    key: &[u8; 32],
+    source: &Path,
+    expected: Option<[u8; 32]>,
+) -> Result<Option<PathBuf>> {
     let mut input = File::open(source).context("Cannot open outgoing attachment")?;
     let metadata = input.metadata()?;
     ensure!(
@@ -498,14 +524,14 @@ fn copy_to(root: &Path, key: &[u8; 32], source: &Path) -> Result<PathBuf> {
         .filter(|s| !s.is_empty() && s.len() <= 12 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
         .unwrap_or("bin")
         .to_ascii_lowercase();
-    let hash: String = digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let actual: [u8; 32] = digest.finalize().into();
+    if expected.is_some_and(|expected| expected != actual) {
+        return Ok(None);
+    }
+    let hash: String = actual.iter().map(|byte| format!("{byte:02x}")).collect();
     let target = root.join("media").join(format!("out-{hash}.{suffix}"));
     writer.publish(&target)?;
-    Ok(target)
+    Ok(Some(target))
 }
 
 struct DiskWriter {
@@ -755,6 +781,53 @@ fn export_to(
 /// manifest records the exact old bytes before their verified atomic replacement.
 pub fn migrate_existing(capture: &Capture) -> Result<()> {
     migrate_directory(capture.root(), capture.key())
+}
+
+/// Older outgoing forwards could have copied the file selected by basename
+/// repair. Rebind only descriptor-verified bytes. Retain the original event
+/// and encrypted file, and recover a missing rendition from its own media job.
+pub(super) fn verify_legacy_outgoing(capture: &Capture) -> Result<()> {
+    use rusqlite::{OptionalExtension, params};
+    let mut db = capture
+        .inner
+        .connection
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Capture lock failed"))?;
+    let tx = db.transaction()?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS capture_migrations (name TEXT PRIMARY KEY)")?;
+    const NAME: &str = "outgoing_attachment_digest_v1";
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM capture_migrations WHERE name=?1)",
+        [NAME],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    let mut after = 0i64;
+    loop {
+        let entry = tx.query_row(
+            "SELECT m.id,m.raw,m.path FROM media_jobs m JOIN events e ON e.sequence=m.event_sequence
+             WHERE m.id>?1 AND m.status='saved' AND e.kind='outgoing_pending' ORDER BY m.id LIMIT 1",
+            [after], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?, r.get::<_,Option<String>>(2)?)),
+        ).optional()?;
+        let Some((id, raw, path)) = entry else { break };
+        after = id;
+        let expected = wa::Message::decode_from_slice(&raw)
+            .ok()
+            .and_then(|msg| descriptor_digest(&msg));
+        let actual = path
+            .as_deref()
+            .and_then(|path| super::relative_media_path(capture.root(), Path::new(path)).ok())
+            .and_then(|path| ChunkFile::open(&capture.root().join(path), capture.key()).ok())
+            .and_then(|file| file.expected_digest().ok());
+        if expected.is_none() || expected != actual {
+            tx.execute("UPDATE media_jobs SET path=NULL, status='queued', attempts=0, error=NULL, retry_at=NULL WHERE id=?1", params![id])?;
+            super::mark_media_dirty(&tx, id)?;
+        }
+    }
+    tx.execute("INSERT INTO capture_migrations(name) VALUES(?1)", [NAME])?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn migrate_directory(root: &Path, key: &[u8; 32]) -> Result<()> {

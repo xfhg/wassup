@@ -2635,6 +2635,7 @@ pub(crate) fn reply_strip_id() -> egui::Id {
 
 /// App data needed while drawing a checked-out conversation.
 struct View<'a> {
+    account: &'a crate::model::AccountId,
     palette: Palette,
     locale: crate::i18n::Locale,
     chat: &'a Chat,
@@ -2678,6 +2679,16 @@ struct View<'a> {
     copy_rows: Option<&'a std::sync::Mutex<Vec<crate::transcript::Row>>>,
     /// How far this chat's downloading attachments have got, by message.
     download_progress: Option<&'a HashMap<String, u8>>,
+}
+
+impl View<'_> {
+    fn sticker_origin(&self, message: &Message) -> crate::model::StickerMessage {
+        crate::model::StickerMessage {
+            account: self.account.clone(),
+            chat: message.chat.clone(),
+            message: message.id.clone(),
+        }
+    }
 }
 
 /// How far `message`'s attachment download has got, once the worker has said.
@@ -3086,6 +3097,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
     let list_label =
         || crate::a11y::messages_list_label(app.locale, &app.chat_title(chat), chat.is_group());
     let view = View {
+        account: &app.account().id,
         palette,
         locale: app.locale,
         chat,
@@ -7092,6 +7104,7 @@ pub(crate) fn list_menu(
     let avatars = HashMap::new();
     let keyboard_navigation = std::cell::Cell::new(false);
     let view = View {
+        account: &app.account().id,
         palette: app.palette,
         locale: app.locale,
         chat,
@@ -7567,7 +7580,10 @@ fn context_menu(
             &crate::i18n::gettext(view.locale, "Add to favorites"),
         )
     {
-        actions.push(Action::SaveSticker(path.clone()));
+        actions.push(Action::SaveChatSticker(
+            view.sticker_origin(message),
+            path.clone(),
+        ));
     }
     if let Some(media) = message.content.media() {
         match &media.path {
@@ -8519,7 +8535,7 @@ fn content(
                     )
                     .clicked()
                     {
-                        actions.push(Action::ViewStickerPack(message.id.clone()));
+                        actions.push(Action::ViewStickerPack(view.sticker_origin(message)));
                     }
                 });
             });
@@ -10176,7 +10192,10 @@ fn picture(
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
             {
-                actions.push(Action::PreviewSticker(path.clone()));
+                actions.push(Action::PreviewChatSticker(
+                    view.sticker_origin(message),
+                    path.clone(),
+                ));
             }
             return rect;
         }
@@ -10222,7 +10241,9 @@ fn picture(
                     .clicked()
                 {
                     let action = match sticker {
-                        Some(_) => Action::PreviewSticker(path.clone()),
+                        Some(_) => {
+                            Action::PreviewChatSticker(view.sticker_origin(message), path.clone())
+                        }
                         None => match crate::image_preview::open_target(path, true) {
                             crate::image_preview::OpenTarget::Preview => Action::PreviewImage {
                                 path: path.clone(),
@@ -12814,6 +12835,7 @@ mod tests {
         let avatars = HashMap::new();
         let keyboard_navigation = std::cell::Cell::new(false);
         let view = View {
+            account: &app.account().id,
             palette: Palette::dark(),
             locale: app.locale,
             chat: &chat,

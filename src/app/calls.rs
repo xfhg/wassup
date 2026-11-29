@@ -237,7 +237,11 @@ impl App {
         remote: Option<std::sync::Arc<egui::ColorImage>>,
         from: Option<String>,
     ) {
-        if self.call_account.as_ref() != Some(&self.account().id) || !self.call_live() {
+        if self.call_account.as_ref() != Some(&self.account().id)
+            || !self.call_live()
+            || self.call_is_private()
+            || self.app_lock.is_locked()
+        {
             return;
         }
         if let Some(image) = local {
@@ -544,6 +548,7 @@ impl App {
             move || waker.wake(),
             // A ringing call always notifies; the limit is for repeated messages.
             false,
+            self.settings.app_lock_hash.as_ref().map(|_| self.locale),
         );
     }
 
@@ -603,6 +608,7 @@ impl App {
             std::sync::Arc::clone(&self.notification_opens),
             move || waker.wake(),
             false,
+            self.settings.app_lock_hash.as_ref().map(|_| self.locale),
         );
     }
 
@@ -692,7 +698,25 @@ impl App {
             Action::SetCallCameraDevice(device) => {
                 self.send_call_command(Command::SetCallCameraDevice(device));
             }
-            Action::AnswerCall => self.send_call_command(Command::AnswerCall),
+            Action::AnswerCall {
+                account,
+                generation,
+                video,
+            } => {
+                if self.call_account.as_ref() == Some(&account)
+                    && self.call.as_ref().is_some_and(|call| {
+                        call.phase == CallPhase::Incoming
+                            && call.generation == generation
+                            && call.video == video
+                    })
+                {
+                    self.send_call_command(Command::AnswerCall {
+                        account,
+                        generation,
+                        video,
+                    });
+                }
+            }
             Action::DeclineCall => {
                 self.send_call_command(Command::DeclineCall);
                 self.dismiss_call();
@@ -757,7 +781,7 @@ pub(super) fn call_notification_eligible(chat: &Chat, now: i64) -> bool {
 mod tests {
     use super::*;
     use crate::account::Account;
-    use crate::backend::LinkStatus;
+    use crate::backend::{Event, LinkStatus};
     use crate::calls::CallOutcome;
     use crate::model::{CallDirection, Dialog};
     use crate::paths::AppDirs;
@@ -1068,6 +1092,74 @@ mod tests {
     }
 
     #[test]
+    fn f006_call_links_wait_for_consent_to_the_actual_url_and_media_mode() {
+        let _on = crate::calls::override_group_calls(true);
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, mut commands) = app(directory.path());
+        let ctx = egui::Context::default();
+        let voice = "https://call.whatsapp.com/voice/AbCdEf1234567890";
+        let video = "https://call.whatsapp.com/video/GhIjKl1234567890";
+        app.apply(Action::OpenUrl(voice.into()), &ctx);
+        assert_eq!(
+            app.dialog,
+            Some(crate::model::Dialog::JoinCallLink(voice.into()))
+        );
+        app.apply(Action::CloseDialog, &ctx);
+        app.apply(Action::ConfirmJoinCall(voice.into()), &ctx);
+        app.apply(Action::OpenUrl(video.into()), &ctx);
+        app.apply(Action::ConfirmJoinCall(voice.into()), &ctx);
+        assert_eq!(
+            app.dialog,
+            Some(crate::model::Dialog::JoinCallLink(video.into()))
+        );
+        assert!(
+            !sent(&mut commands)
+                .iter()
+                .any(|command| matches!(command, Command::JoinCallLink { .. }))
+        );
+        app.apply(Action::ConfirmJoinCall(video.into()), &ctx);
+        assert!(sent(&mut commands).iter().any(|command| matches!(command, Command::JoinCallLink { token, video:true, .. } if token == "GhIjKl1234567890")));
+    }
+
+    #[test]
+    fn f030_chat_lock_discards_existing_and_late_pictures_and_leaves_call_transport_running() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, mut commands) = app(directory.path());
+        let mut call = update(1, CallPhase::Active);
+        call.video = true;
+        app.handle_call_update(call);
+        let frame = std::sync::Arc::new(egui::ColorImage::filled([2, 2], egui::Color32::RED));
+        app.handle_call_video(Some(frame.clone()), Some(frame.clone()), None);
+        assert!(app.call_remote_frame.is_some());
+        let mut locked = app.chat(ADA).unwrap().clone();
+        locked.locked = true;
+        app.apply_backend_event(Event::ChatUpdated(Box::new(locked)), true);
+        let pending = crate::backend::CallPictures {
+            local: Some(frame.clone()),
+            remote: Some(frame.clone()),
+            members: [(ADA.to_owned(), frame)].into_iter().collect(),
+        };
+        app.apply_backend_event(
+            Event::CallVideo {
+                generation: 1,
+                pictures: std::sync::Arc::new(std::sync::Mutex::new(pending)),
+            },
+            true,
+        );
+        assert!(
+            app.call_remote_frame.is_none()
+                && app.call_local_frame.is_none()
+                && app.call_member_frames.is_empty()
+        );
+        assert!(app.call_surface_hidden && app.call_live());
+        assert!(
+            !sent(&mut commands)
+                .iter()
+                .any(|command| matches!(command, Command::HangupCall))
+        );
+    }
+
+    #[test]
     fn a_call_link_is_joined_here() {
         let _on = crate::calls::override_group_calls(true);
         let directory = tempfile::tempdir().unwrap();
@@ -1075,6 +1167,12 @@ mod tests {
         let ctx = egui::Context::default();
         app.apply(
             Action::OpenUrl("https://call.whatsapp.com/video/AbCdEf1234567890".to_owned()),
+            &ctx,
+        );
+        assert!(sent(&mut commands).is_empty());
+        assert!(app.call.is_none());
+        app.apply(
+            Action::ConfirmJoinCall("https://call.whatsapp.com/video/AbCdEf1234567890".into()),
             &ctx,
         );
         let sent = sent(&mut commands);
@@ -1128,12 +1226,47 @@ mod tests {
             !app.call_live_here(ADA),
             "the account on screen has no call"
         );
-        app.apply(Action::AnswerCall, &ctx);
+        let offer = app.call.clone().unwrap();
+        let account = app.call_account.clone().unwrap();
+        app.apply(
+            Action::AnswerCall {
+                account: account.clone(),
+                generation: offer.generation + 1,
+                video: offer.video,
+            },
+            &ctx,
+        );
+        app.apply(
+            Action::AnswerCall {
+                account: account.clone(),
+                generation: offer.generation,
+                video: !offer.video,
+            },
+            &ctx,
+        );
+        assert!(
+            sent(&mut second)
+                .iter()
+                .all(|command| !matches!(command, Command::AnswerCall { .. }))
+        );
+        app.apply(
+            Action::AnswerCall {
+                account,
+                generation: offer.generation,
+                video: offer.video,
+            },
+            &ctx,
+        );
         app.apply(Action::SetCallMuted(true), &ctx);
         let calls = |commands: Vec<Command>| -> Vec<Command> {
             commands
                 .into_iter()
-                .filter(|command| matches!(command, Command::AnswerCall | Command::SetCallMuted(_)))
+                .filter(|command| {
+                    matches!(
+                        command,
+                        Command::AnswerCall { .. } | Command::SetCallMuted(_)
+                    )
+                })
                 .collect()
         };
         assert!(
@@ -1142,7 +1275,7 @@ mod tests {
         );
         assert!(matches!(
             calls(sent(&mut second)).as_slice(),
-            [Command::AnswerCall, Command::SetCallMuted(true)]
+            [Command::AnswerCall { .. }, Command::SetCallMuted(true)]
         ));
     }
 

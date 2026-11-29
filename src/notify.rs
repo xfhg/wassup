@@ -9,6 +9,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos::deliver;
+
 pub use fastframe_dock::Badge;
 #[cfg(target_os = "windows")]
 pub use fastframe_dock::Taskbar;
@@ -65,15 +70,23 @@ enum Stop {
     Release,
 }
 
-/// What a notification still to be shown was told meanwhile: `None` when its
-/// chat was read (don't show it), else whether it may wait for a click. A
-/// notification released in a burst before it appeared is still shown.
-fn before_showing(cancelled: &mut tokio::sync::oneshot::Receiver<Stop>) -> Option<bool> {
-    match cancelled.try_recv() {
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Some(true),
-        Ok(Stop::Release) => Some(false),
-        Ok(Stop::Close) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => None,
-    }
+/// Only a registered, still waiting notification may be submitted to the OS.
+fn before_showing(cancelled: &mut tokio::sync::oneshot::Receiver<Stop>) -> bool {
+    matches!(
+        cancelled.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    )
+}
+
+/// Keep revocation and the synchronous handoff to the native service in one order.
+/// All permission prompts, file reads and callback waits run outside this lock.
+fn submit_if_waiting<T>(
+    publication: &Mutex<()>,
+    cancelled: &mut tokio::sync::oneshot::Receiver<Stop>,
+    submit: impl FnOnce() -> T,
+) -> Option<T> {
+    let _gate = publication.lock().unwrap_or_else(|p| p.into_inner());
+    before_showing(cancelled).then(submit)
 }
 
 /// Cancellation is registered before delivery starts, so reading a chat while
@@ -81,6 +94,7 @@ fn before_showing(cancelled: &mut tokio::sync::oneshot::Receiver<Stop>) -> Optio
 #[derive(Default)]
 pub struct Notifications {
     pending: PendingByAccountChat,
+    publication: Arc<Mutex<()>>,
     /// Order of registration, so the oldest waiting notification is released first.
     registered: u64,
     /// When each limited chat last showed a notification. Shared so a failed
@@ -98,6 +112,22 @@ pub struct Shown {
     pub body: String,
     pub picture: Option<PathBuf>,
     pub sound: NotificationSound,
+}
+
+impl Shown {
+    /// Backends that queue after the last revocation check receive generic text
+    /// whenever a password protects the app. The click target stays in Wassup.
+    fn prepare(
+        mut self,
+        protected_locale: Option<crate::i18n::Locale>,
+        can_revoke_at_submission: bool,
+    ) -> Self {
+        if let Some(locale) = protected_locale.filter(|_| !can_revoke_at_submission) {
+            (self.title, self.body) = locked_lines(locale);
+            self.picture = None;
+        }
+        self
+    }
 }
 
 impl Notifications {
@@ -123,6 +153,7 @@ impl Notifications {
     }
 
     fn release_oldest(&mut self) {
+        let _gate = self.publication.lock().unwrap_or_else(|p| p.into_inner());
         let oldest = self
             .pending
             .iter()
@@ -144,6 +175,7 @@ impl Notifications {
     }
 
     pub fn clear(&mut self, account: &crate::model::AccountId, chat: &str) {
+        let _gate = self.publication.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entries) = self
             .pending
             .remove(&(account.as_str().to_owned(), chat.to_owned()))
@@ -218,6 +250,7 @@ impl Notifications {
     }
 
     pub fn clear_account(&mut self, account: &crate::model::AccountId) {
+        let _gate = self.publication.lock().unwrap_or_else(|p| p.into_inner());
         let account = account.as_str();
         self.throttle
             .lock()
@@ -239,6 +272,7 @@ impl Notifications {
     }
 
     pub fn clear_all(&mut self) {
+        let _gate = self.publication.lock().unwrap_or_else(|p| p.into_inner());
         self.pending.clear();
     }
 
@@ -254,7 +288,15 @@ impl Notifications {
         opened: Arc<Mutex<Vec<NotificationTarget>>>,
         wake: impl Fn() + Send + 'static,
         limited: bool,
+        protected_locale: Option<crate::i18n::Locale>,
     ) {
+        let payload = Shown {
+            title,
+            body,
+            picture,
+            sound,
+        }
+        .prepare(protected_locale, cfg!(target_os = "macos"));
         let key = match target.message {
             Some(_) => target.chat.clone(),
             None => call_key(&target.chat),
@@ -267,16 +309,18 @@ impl Notifications {
             Box::new(|| {})
         };
         if cfg!(test) {
-            self.shown.push(Shown {
-                title,
-                body,
-                picture,
-                sound,
-            });
+            self.shown.push(payload);
             return;
         }
+        let Shown {
+            title,
+            body,
+            picture,
+            sound,
+        } = payload;
         let undo = Arc::new(Mutex::new(Some(failed)));
         let undo_spawn = Arc::clone(&undo);
+        let publication = Arc::clone(&self.publication);
         let spawned = std::thread::Builder::new()
             .name("notification".into())
             .spawn(move || {
@@ -286,9 +330,6 @@ impl Notifications {
                         undo();
                     }
                 };
-                if !played_by_notification(&sound) {
-                    play_sound(sound.clone());
-                }
                 deliver(
                     &title,
                     &body,
@@ -298,6 +339,7 @@ impl Notifications {
                     opened,
                     wake,
                     cancelled,
+                    publication,
                     failed,
                 )
             });
@@ -437,6 +479,7 @@ fn notification_app_id() -> &'static str {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 /// Fastframe owns the platform adapters and one bounded native worker. This
 /// thread only keeps Wassup's account-scoped cancellation and click routing.
 #[expect(clippy::too_many_arguments)]
@@ -449,14 +492,15 @@ fn deliver(
     opened: Arc<Mutex<Vec<NotificationTarget>>>,
     wake: impl Fn() + Send + 'static,
     mut cancelled: tokio::sync::oneshot::Receiver<Stop>,
+    publication: Arc<Mutex<()>>,
     failed: impl FnOnce(),
 ) {
     use fastframe_notifications::{App, Client, Event, Notification};
     static CLIENT: std::sync::OnceLock<Result<Client, fastframe_notifications::Error>> =
         std::sync::OnceLock::new();
-    let Some(may_wait) = before_showing(&mut cancelled) else {
+    if !before_showing(&mut cancelled) {
         return;
-    };
+    }
     let client = match CLIENT.get_or_init(|| {
         Client::new(
             App::new(notification_app_id(), "Wassup")
@@ -489,33 +533,37 @@ fn deliver(
     runtime.block_on(async {
         // Retain the existing permission request on first notification. The
         // framework rechecks OS settings without caching a permission denial.
-        if let Err(error) = client.request_permission().await {
+        if let Err(error) = tokio::select! {
+            biased;
+            _ = &mut cancelled => return,
+            permission = client.request_permission() => permission,
+        } {
             log::debug!("native notification permission unavailable: {error}");
             failed();
             return;
         }
         // Reading the chat during a permission prompt must suppress delivery.
-        let may_wait = if may_wait {
-            let Some(wait) = before_showing(&mut cancelled) else { return; };
-            wait
-        } else { false };
         let mut notification = Notification::new(title).body(body).category("im.received").sound(native_sound(sound)).action("default", "Open");
         if let Some(picture) = picture { notification = notification.image(picture); }
         let (events, mut responses) = tokio::sync::mpsc::unbounded_channel();
-        let handle = match client.show_with(notification, move |event| { let _ = events.send(event); }) {
+        let Some(result) = submit_if_waiting(&publication, &mut cancelled, || client.show_with(notification, move |event| { let _ = events.send(event); })) else { return; };
+        let handle = match result {
             Ok(handle) => handle,
             Err(error) => { log::debug!("native notification unavailable: {error}"); failed(); return; }
         };
+        let mut admitted = false;
         loop {
             tokio::select! {
                 biased;
-                stop = &mut cancelled, if may_wait => {
-                    if stop != Ok(Stop::Release) { handle.close(); }
+                stop = &mut cancelled => {
+                    if !admitted || stop != Ok(Stop::Release) { handle.close(); }
                     return;
                 }
                 response = responses.recv() => match response {
-                    Some(Event::Shown) if may_wait => {},
-                    Some(Event::Shown) => return,
+                    Some(Event::Shown) => {
+                        admitted = true;
+                        if !played_by_notification(sound) { play_sound(sound.clone()); }
+                    },
                     Some(Event::Activated) => {
                         opened.lock().unwrap_or_else(|p| p.into_inner()).push(target);
                         wake();
@@ -567,6 +615,29 @@ mod tests {
     fn account(id: &str) -> AccountId {
         AccountId(id.into())
     }
+    #[test]
+    fn password_protected_queued_backends_receive_only_generic_payloads() {
+        let locale = crate::i18n::Locale::English;
+        for body in [
+            "private message",
+            "private incoming caller",
+            "private phone-only caller",
+        ] {
+            let source = Shown {
+                title: "private chat".into(),
+                body: body.into(),
+                picture: Some("private-avatar".into()),
+                sound: NotificationSound::Alert,
+            };
+            let generic = source.clone().prepare(Some(locale), false);
+            assert_eq!((generic.title, generic.body), locked_lines(locale));
+            assert!(generic.picture.is_none());
+            assert_eq!(generic.sound, source.sound);
+            assert_eq!(source.clone().prepare(Some(locale), true), source);
+            assert_eq!(source.clone().prepare(None, false), source);
+        }
+    }
+
     #[test]
     fn native_sound_preserves_system_sound_and_silence() {
         assert_eq!(
@@ -739,22 +810,35 @@ mod tests {
         assert_eq!(waiting[1].try_recv(), Err(TryRecvError::Empty));
     }
 
-    /// A burst past the limit releases notifications that have not appeared
-    /// yet: they are still shown, only not waited on. A read chat's are not.
     #[test]
-    fn a_notification_released_before_it_appears_is_still_shown() {
+    fn eviction_and_lock_at_the_os_boundary_suppress_only_unsubmitted_work() {
         let mut notifications = Notifications::default();
         let one = account("1");
-        let mut first = notifications.register(&one, "a");
-        let mut read = notifications.register(&one, "b");
-        let _waiting: Vec<_> = (0..WAITING_LIMIT - 1)
+        let mut accepted = notifications.register(&one, "accepted");
+        let mut queued = notifications.register(&one, "queued");
+        let mut read = notifications.register(&one, "read");
+        let gate = Arc::clone(&notifications.publication);
+        let (ready, prepared) = std::sync::mpsc::sync_channel(0);
+        let (resume, paused) = std::sync::mpsc::sync_channel(0);
+        let backend = std::thread::spawn(move || {
+            let mut desktop = Vec::new();
+            submit_if_waiting(&gate, &mut accepted, || desktop.push("accepted"));
+            // The backend now holds both jobs, paused just before the native
+            // call. Its preparation queue already received their private text.
+            ready.send(()).unwrap();
+            paused.recv().unwrap();
+            assert_eq!(accepted.try_recv(), Ok(Stop::Release));
+            submit_if_waiting(&gate, &mut queued, || desktop.push("evicted"));
+            submit_if_waiting(&gate, &mut read, || desktop.push("locked"));
+            desktop
+        });
+        prepared.recv().unwrap();
+        let _retained: Vec<_> = (0..WAITING_LIMIT - 1)
             .map(|index| notifications.register(&one, &format!("chat {index}")))
             .collect();
-        notifications.clear(&one, "b");
-        assert_eq!(before_showing(&mut first), Some(false));
-        assert_eq!(before_showing(&mut read), None);
-        let mut fresh = notifications.register(&one, "c");
-        assert_eq!(before_showing(&mut fresh), Some(true));
+        notifications.clear_all();
+        resume.send(()).unwrap();
+        assert_eq!(backend.join().unwrap(), ["accepted"]);
     }
 
     #[test]
@@ -796,6 +880,7 @@ mod tests {
             Default::default(),
             || {},
             false,
+            None,
         );
         std::thread::sleep(std::time::Duration::from_secs(2));
     }

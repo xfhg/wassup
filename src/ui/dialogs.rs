@@ -44,9 +44,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     420.0_f32.min((ui.ctx().content_rect().width() - 48.0).max(180.0))
                 }
                 Dialog::UnlockLockedChats | Dialog::ConfirmLockChat(_) => 380.0,
-                Dialog::ConfirmDeleteChat(_) | Dialog::JoinGroup | Dialog::ConfirmStartOver => {
-                    380.0
-                }
+                Dialog::ConfirmDeleteChat(_)
+                | Dialog::JoinGroup
+                | Dialog::JoinCallLink(_)
+                | Dialog::ConfirmStartOver => 380.0,
                 Dialog::ConfirmClearChat(_) => 380.0,
                 Dialog::ExportChat { .. } => {
                     380.0_f32.min((ui.ctx().content_rect().width() - 48.0).max(180.0))
@@ -130,6 +131,32 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
                 Dialog::Forward { messages, .. } => forward(app, ui, &messages),
                 Dialog::JoinGroup => join_group(app, ui),
+                Dialog::JoinCallLink(url) => {
+                    let video = crate::safety::call_link(&url).is_some_and(|(_, video)| video);
+                    title(
+                        ui,
+                        app,
+                        if video {
+                            "Join video call?"
+                        } else {
+                            "Join voice call?"
+                        },
+                    );
+                    ui.label(&url);
+                    ui.label(if video {
+                        "Joining uses your default microphone, speakers and camera."
+                    } else {
+                        "Joining uses your default microphone and speakers."
+                    });
+                    ui.horizontal(|ui| {
+                        if theme::pill_button(ui, &app.palette, "Cancel", false).clicked() {
+                            app.actions.push(Action::CloseDialog);
+                        }
+                        if theme::pill_button(ui, &app.palette, "Join", true).clicked() {
+                            app.actions.push(Action::ConfirmJoinCall(url));
+                        }
+                    });
+                }
                 Dialog::ConfirmStartOver => confirm_start_over(app, ui),
                 Dialog::StickerPack => sticker_pack(app, ui),
                 Dialog::StickerMaker => sticker_maker(app, ui),
@@ -1464,8 +1491,9 @@ fn sticker_pack(app: &mut App, ui: &mut egui::Ui) {
                 true,
             )
             .clicked()
+                && let Some(scope) = app.pack_scope.clone()
             {
-                app.actions.push(Action::AddStickerPack);
+                app.actions.push(Action::AddStickerPack(scope));
             }
             if theme::pill_button(ui, &palette, &crate::i18n::gettext(locale, "Close"), false)
                 .clicked()

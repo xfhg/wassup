@@ -2049,6 +2049,7 @@ fn deleted_context_fixture(app: &mut App) {
             context.saved.history.clear();
             context.saved.history_truncated = false;
             context.saved.deletion_observed = false;
+            context.saved.deletion_received_at = None;
             context.saved.attachments.clear();
             if original.canonical_chat == SAMPLES[1].id {
                 context.sender_id = SAMPLES[2].id.into();
@@ -2832,11 +2833,14 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                                 observed_on_whatsapp: true,
                                 send_accepted: sender == ME,
                                 deletion_observed: sender != ME,
+                                deletion_received_at: (sender != ME).then_some(now - ago + 120),
                                 source: "durable_inbound".into(),
                                 markdown_path: app.account().dirs.cache.join("retained-fixture.md"),
                                 attachments: Vec::new(),
-                                history: if sequence == 4 {
-                                    vec![SavedObservation {
+                                history: {
+                                    let mut history = Vec::new();
+                                    if sequence == 4 {
+                                        history.push(SavedObservation {
                                         sequence: 7,
                                         kind: "edited".into(),
                                         text: "Meet at the library at 18:30?".into(),
@@ -2845,9 +2849,21 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                                         observed_at: now - ago + 60,
                                         source: "durable_inbound".into(),
                                         attachments: Vec::new(),
-                                    }]
-                                } else {
-                                    Vec::new()
+                                        });
+                                    }
+                                    if sender != ME {
+                                        history.push(SavedObservation {
+                                            sequence: 10 + sequence,
+                                            kind: "deleted".into(),
+                                            text: "Sender requested deletion. The saved original is retained.".into(),
+                                            sender: sender.into(),
+                                            sent_at: now - ago + 119,
+                                            observed_at: now - ago + 120,
+                                            source: "durable_inbound".into(),
+                                            attachments: Vec::new(),
+                                        });
+                                    }
+                                    history
                                 },
                                 history_truncated: false,
                             },
@@ -4205,7 +4221,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                         still: Some(still.clone()),
                         animated: Some(animated.clone()),
                         animated_source: None,
-                        mp4: String::new(),
+
                         width: 200,
                         height: if index % 2 == 0 { 150 } else { 200 },
                     })
@@ -14122,7 +14138,7 @@ mod tests {
         let commands = app.backend.take_demo_commands();
         assert!(
             commands.iter().any(
-                |command| matches!(command, crate::backend::Command::SaveSticker { path } if *path == received)
+                |command| matches!(command, crate::backend::Command::SaveSticker { path, .. } | crate::backend::Command::SaveChatSticker { path, .. } if *path == received)
             ),
             "{commands:?}"
         );
@@ -23035,10 +23051,10 @@ mod tests {
                 Stop::ChatSearch,
                 Stop::Messages,
                 Stop::Chats,
-                Stop::Backroom,
                 Stop::Calls,
                 Stop::Deleted,
                 Stop::Starred,
+                Stop::Backroom,
                 Stop::Archived,
                 Stop::Locked,
                 Stop::Settings,
@@ -23154,10 +23170,10 @@ mod tests {
                         Stop::ChatSearch,
                         Stop::Messages,
                         Stop::Chats,
-                        Stop::Backroom,
                         Stop::Calls,
                         Stop::Deleted,
                         Stop::Starred,
+                        Stop::Backroom,
                         Stop::Archived,
                         Stop::Locked,
                         Stop::Settings,
@@ -25527,7 +25543,8 @@ mod call_surface_tests {
                 .iter()
                 .any(|command| matches!(
                     command,
-                    crate::backend::Command::AnswerCall | crate::backend::Command::DeclineCall
+                    crate::backend::Command::AnswerCall { .. }
+                        | crate::backend::Command::DeclineCall
                 )),
             "escape neither answers nor declines"
         );
@@ -26181,7 +26198,7 @@ mod rail_tests {
         assert_eq!(
             drawn
                 .iter()
-                .filter(|text| text.as_str() == "Deleted")
+                .filter(|text| matches!(text.as_str(), "Deleted for everyone" | "Deleted for me"))
                 .count(),
             2
         );
@@ -26202,6 +26219,77 @@ mod rail_tests {
             drawn.contains(&"Grace Hopper".to_owned()),
             "context can come from another group participant"
         );
+    }
+
+    #[test]
+    fn deleted_metadata_shows_status_once_and_combines_recorded_times() {
+        for width in [420.0, 1180.0] {
+            let (mut app, ctx) = open("deleted-group", true);
+            app.deleted_show_thread = true;
+            let locale = app.locale;
+            let remote = app
+                .deleted_context
+                .iter_mut()
+                .find(|row| row.message.saved.sequence == 4)
+                .unwrap();
+            remote
+                .message
+                .saved
+                .attachments
+                .push(crate::capture::view::SavedAttachment {
+                    status: "saved".into(),
+                    path: Some(std::path::PathBuf::from("synthetic-attachment.png")),
+                    error: None,
+                });
+            let expected = format!(
+                "Sent {} · Deletion received {}",
+                crate::util::moment_stamp(locale, remote.message.saved.sent_at),
+                crate::util::moment_stamp(
+                    locale,
+                    remote.message.saved.deletion_received_at.unwrap()
+                ),
+            );
+            let local = app
+                .deleted_context
+                .iter_mut()
+                .find(|row| row.message.saved.sequence == 5)
+                .unwrap();
+            local.message.saved.observed_at += 180;
+            let local_timing = format!(
+                "Sent {}",
+                crate::util::moment_stamp(locale, local.message.saved.sent_at)
+            );
+            for _ in 0..2 {
+                frame_at(&mut app, &ctx, egui::vec2(width, 1800.0), Vec::new());
+            }
+            let drawn = frame_at(&mut app, &ctx, egui::vec2(width, 1800.0), Vec::new());
+            assert!(
+                drawn.contains(&expected),
+                "sent and receipt time share one footer"
+            );
+            assert!(
+                drawn.contains(&local_timing),
+                "no deletion time is invented for local removal"
+            );
+            assert!(
+                !drawn
+                    .iter()
+                    .any(|text| text.contains("Sender requested deletion")
+                        || text.starts_with("Deletion received")
+                        || text == "Deleted")
+            );
+            for label in ["Deleted for everyone", "Deleted for me", "Save attachment"] {
+                assert_eq!(
+                    drawn.iter().filter(|text| text.as_str() == label).count(),
+                    1,
+                    "{label}, {width}"
+                );
+            }
+            assert!(
+                drawn.contains(&"Meet at the library at 18:30?".to_owned()),
+                "edits remain visible"
+            );
+        }
     }
 
     #[test]
@@ -26516,8 +26604,108 @@ mod rail_tests {
     }
 
     #[test]
+    fn deleted_refresh_keeps_text_controls_and_pointer_targets_in_place() {
+        fn geometry(app: &mut App, ctx: &egui::Context, width: f32) -> Vec<(String, egui::Pos2)> {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 780.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.background_frame(&ui.ctx().clone());
+                    app.frame_ui(ui);
+                },
+            );
+            output.textures_delta.clear();
+            fn collect(shape: &egui::Shape, text: &mut Vec<(String, egui::Pos2)>) {
+                match shape {
+                    egui::Shape::Text(shape) => text.push((shape.galley.text().into(), shape.pos)),
+                    egui::Shape::Vec(shapes) => {
+                        shapes.iter().for_each(|shape| collect(shape, text))
+                    }
+                    _ => {}
+                }
+            }
+            let mut text = Vec::new();
+            for clipped in output.shapes {
+                collect(&clipped.shape, &mut text);
+            }
+            text
+        }
+
+        for page in ["deleted", "deleted-sender"] {
+            for width in [420.0, 1180.0] {
+                let (mut app, ctx) = open(page, true);
+                // Keep the rail avatar on its initials. Loading its picture on
+                // another thread can remove the initials between geometry samples.
+                if let Some(me) = app.me.clone() {
+                    app.avatars.insert(me, None);
+                }
+                app.deleted_show_thread = true;
+                for _ in 0..3 {
+                    frame(&mut app, &ctx, width, Vec::new());
+                }
+                let before = geometry(&mut app, &ctx, width);
+                let controls = deleted_control_rects(&ctx);
+                for (loading, context) in
+                    [(true, false), (true, true), (false, true), (false, false)].repeat(2)
+                {
+                    app.deleted_loading = loading;
+                    app.deleted_context_loading = context;
+                    assert_eq!(geometry(&mut app, &ctx, width), before, "{page}, {width}");
+                    assert_eq!(deleted_control_rects(&ctx), controls);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deleted_history_pages_load_without_a_visible_loading_label() {
+        let (mut app, ctx) = open("deleted", false);
+        for row in app.deleted_context.iter_mut().filter(|row| row.anchor) {
+            row.message.saved.history_truncated = true;
+        }
+        let drawn = frame_at(&mut app, &ctx, egui::vec2(1180.0, 3000.0), Vec::new());
+        frame_at(&mut app, &ctx, egui::vec2(1180.0, 3000.0), Vec::new());
+        assert!(
+            !app.deleted_history_loading.is_empty(),
+            "visible history tails still request their next page"
+        );
+        for row in app.deleted_context.iter().filter(|row| row.anchor) {
+            assert!(
+                app.deleted_history_loading.contains(&(
+                    row.message.canonical_chat.clone(),
+                    row.message.saved.message_id.clone(),
+                    row.message
+                        .saved
+                        .history
+                        .last()
+                        .map_or(0, |observation| observation.sequence),
+                )),
+                "hidden deletion notices still advance the history cursor"
+            );
+        }
+        assert!(
+            !drawn
+                .iter()
+                .any(|text| text.starts_with("Loading more history"))
+        );
+    }
+
+    #[test]
     fn deleted_context_refresh_preserves_the_message_being_read_after_scrolling() {
         let (mut app, ctx) = open("deleted", false);
+        let account = app.account().id.as_str().to_owned();
+        let initial = crate::ui::deleted::viewport_anchor(
+            &ctx,
+            &account,
+            crate::model::DeletedGrouping::Chat,
+            SAMPLES[0].id,
+        )
+        .expect("visible message before scrolling");
         frame(
             &mut app,
             &ctx,
@@ -26535,7 +26723,6 @@ mod rail_tests {
         for _ in 0..25 {
             frame(&mut app, &ctx, 1180.0, Vec::new());
         }
-        let account = app.account().id.as_str().to_owned();
         let before = crate::ui::deleted::viewport_anchor(
             &ctx,
             &account,
@@ -26543,6 +26730,33 @@ mod rail_tests {
             SAMPLES[0].id,
         )
         .expect("visible message after scrolling");
+        assert!(
+            (&before.0, &before.1) != (&initial.0, &initial.1)
+                || (before.2 - initial.2).abs() > 1.0,
+            "scrolling must move the reading position and stay there: {initial:?}, {before:?}"
+        );
+        let refreshed = app.deleted_context.clone();
+        for _ in 0..3 {
+            app.deleted_context_loading = true;
+            frame(&mut app, &ctx, 1180.0, Vec::new());
+            app.deleted_context = refreshed.clone();
+            app.deleted_context_loading = false;
+            for _ in 0..3 {
+                frame(&mut app, &ctx, 1180.0, Vec::new());
+            }
+            let current = crate::ui::deleted::viewport_anchor(
+                &ctx,
+                &account,
+                crate::model::DeletedGrouping::Chat,
+                SAMPLES[0].id,
+            )
+            .expect("visible message after identical refresh");
+            assert_eq!((&before.0, &before.1), (&current.0, &current.1));
+            assert!(
+                (before.2 - current.2).abs() < 1.0,
+                "identical refresh must preserve the scrolled position: {before:?}, {current:?}"
+            );
+        }
         let mut earlier = app
             .deleted_context
             .iter()
@@ -26714,8 +26928,9 @@ mod rail_tests {
         assert_eq!(labels.len(), 3, "Back returns to the complete sender list");
     }
 
-    /// The rail stands at the window's left edge beside the list, with Chats
-    /// and Calls at its top and Starred, Settings and our avatar at its foot;
+    /// The rail stands at the window's left edge beside the list, with Chats,
+    /// Calls and Deleted at its top and Starred, Backroom, Settings and our
+    /// avatar at its foot;
     /// with the list hidden, the chats' avatars fill it between the two. On
     /// macOS it starts below the traffic lights.
     #[test]
@@ -26733,38 +26948,39 @@ mod rail_tests {
                 header.left() >= rail.right(),
                 "{macos}: the list is beside it"
             );
-            let top = [
-                Destination::Chats,
-                Destination::Backroom,
-                Destination::Calls,
-                Destination::Deleted,
-            ]
-            .map(|destination| destination_rect(&ctx, destination));
+            let top = [Destination::Chats, Destination::Calls, Destination::Deleted]
+                .map(|destination| destination_rect(&ctx, destination));
             let starred = destination_rect(&ctx, Destination::Starred);
             let shown_starred = starred;
+            let backroom = destination_rect(&ctx, Destination::Backroom);
+            let shown_backroom = backroom;
             let settings = destination_rect(&ctx, Destination::Settings);
             let shown_settings = settings;
             let me = stop_rect(&ctx, Stop::Profile).expect("our avatar is drawn");
-            for rect in top.iter().chain([&starred, &settings, &me]) {
+            for rect in top.iter().chain([&starred, &backroom, &settings, &me]) {
                 assert!(rail.contains_rect(*rect), "{macos}: {rect:?} in {rail:?}");
             }
             assert!(top.windows(2).all(|pair| pair[0].bottom() <= pair[1].top()));
-            // Starred heads the bottom group, a plate and a gap above
-            // Archived, or Settings when nothing is archived or locked.
+            // Backroom follows Starred at the foot, before the conditional folders.
+            assert!(
+                (backroom.top() - starred.bottom() - 8.0).abs() < 0.5,
+                "{macos}: Backroom directly below Starred: {starred:?} {backroom:?}"
+            );
             let below = if Destination::Archived.offered(&app) {
                 destination_rect(&ctx, Destination::Archived)
             } else {
                 settings
             };
             assert!(
-                (below.top() - starred.bottom() - 8.0).abs() < 0.5,
-                "{macos}: Starred directly above the next bottom button: {starred:?} {below:?}"
+                (below.top() - backroom.bottom() - 8.0).abs() < 0.5,
+                "{macos}: Backroom directly above the next bottom button: {backroom:?} {below:?}"
             );
             assert!(
-                starred.top() > top[3].bottom() + 100.0,
+                starred.top() > top[2].bottom() + 100.0,
                 "{macos}: at the foot"
             );
             assert_eq!(starred.size(), egui::vec2(36.0, 36.0));
+            assert_eq!(backroom.size(), egui::vec2(36.0, 36.0));
             assert!(
                 (me.top() - settings.bottom() - 8.0).abs() < 0.5
                     && (rail.bottom() - me.bottom() - 8.0).abs() < 0.5,
@@ -26801,21 +27017,18 @@ mod rail_tests {
             let starred = destination_rect(&ctx, Destination::Starred);
             let settings = destination_rect(&ctx, Destination::Settings);
             let calls = destination_rect(&ctx, Destination::Calls);
+            let deleted = destination_rect(&ctx, Destination::Deleted);
             let show = stop_rect(&ctx, Stop::Sidebar).expect("Show the chat list");
-            assert!(rail.contains_rect(show) && show.top() >= calls.bottom());
+            assert!(rail.contains_rect(show) && show.top() >= deleted.bottom());
             // Nothing the list's toggle leaves in place moves.
             assert_eq!(chats, top[0], "{macos}: Chats stays put");
             assert_eq!(
                 destination_rect(&ctx, Destination::Backroom),
-                top[1],
+                shown_backroom,
                 "{macos}: Backroom stays put"
             );
-            assert_eq!(calls, top[2], "{macos}: Calls stays put");
-            assert_eq!(
-                destination_rect(&ctx, Destination::Deleted),
-                top[3],
-                "{macos}: Deleted stays put"
-            );
+            assert_eq!(calls, top[1], "{macos}: Calls stays put");
+            assert_eq!(deleted, top[2], "{macos}: Deleted stays put");
             assert_eq!(starred, shown_starred, "{macos}: Starred stays put");
             assert_eq!(settings, shown_settings, "{macos}: Settings stays put");
             let first = app.visible_chats()[0].id.clone();
@@ -26826,7 +27039,7 @@ mod rail_tests {
                 "{macos}: {avatar:?} in {rail:?}"
             );
             assert!(
-                avatar.top() >= calls.bottom() && avatar.bottom() <= starred.top(),
+                avatar.top() >= deleted.bottom() && avatar.bottom() <= starred.top(),
                 "{macos}: between the top group and Starred: {avatar:?}"
             );
             // Under Show the chat list, which takes a cell of its own.
@@ -26903,10 +27116,10 @@ mod rail_tests {
                     }
                     let mut expected = vec![
                         Stop::Chats,
-                        Stop::Backroom,
                         Stop::Calls,
                         Stop::Deleted,
                         Stop::Starred,
+                        Stop::Backroom,
                         Stop::Archived,
                         Stop::Locked,
                         Stop::Settings,

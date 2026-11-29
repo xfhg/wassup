@@ -410,15 +410,7 @@ fn sender_list(
     {
         actions.push(Action::MoreDeleted);
     }
-    small(
-        &mut footer,
-        &palette,
-        if app.deleted_loading {
-            "Loading saved messages…"
-        } else {
-            "Search covers loaded messages."
-        },
-    );
+    small(&mut footer, &palette, "Search covers loaded messages.");
 }
 
 fn header_room(ui: &egui::Ui, content: f32) -> super::CaptionRoom {
@@ -703,8 +695,6 @@ fn thread(
                             )
                             .wrap(),
                         );
-                    } else if app.deleted_context_loading {
-                        small(ui, &palette, "Updating context…");
                     }
                 });
             ui.painter().hline(
@@ -757,7 +747,7 @@ fn thread(
                     &group.key,
                 ))
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
+                .show_viewport(ui, |ui, viewport| {
                     Frame::new()
                         .inner_margin(Margin::symmetric(if narrow { 14 } else { 24 }, 16))
                         .show(ui, |ui| {
@@ -807,6 +797,7 @@ fn thread(
                                 ui.add_space(12.0);
                             }
                         });
+                    viewport.min.y
                 });
             preserve_viewport(ui, viewport_id, &output, &row_rects);
         });
@@ -934,7 +925,7 @@ pub(crate) fn viewport_anchor(
 fn preserve_viewport(
     ui: &egui::Ui,
     memory_id: egui::Id,
-    output: &egui::scroll_area::ScrollAreaOutput<()>,
+    output: &egui::scroll_area::ScrollAreaOutput<f32>,
     rows: &[(String, String, Rect)],
 ) {
     let previous = ui
@@ -963,6 +954,7 @@ fn preserve_viewport(
     if let Some(previous) = &previous
         && previous.offset > 0.5
         && !user_scrolled
+        && (output.state.offset.y - output.inner).abs() < 0.5
         && (output.state.offset.y - previous.offset).abs() < 0.5
         && let Some((chat, message, relative_y)) = &previous.anchor
         && let Some((_, _, rect)) = rows
@@ -1005,7 +997,8 @@ fn preserve_viewport(
             memory_id,
             ThreadViewport {
                 anchor,
-                offset: output.state.offset.y,
+                // ScrollArea applies input after layout; keep the offset that painted the anchor.
+                offset: output.inner,
             },
         )
     });
@@ -1073,7 +1066,11 @@ fn message_bubble(
     let deleted = !row.reason.is_empty();
     let (palette, fill, label_color) = message_palette(&app.palette, deleted);
     let width = ui.available_width().min(610.0);
-    let has_history = !row.saved.history.is_empty();
+    let history =
+        row.saved.history.iter().filter(|observation| {
+            observation.kind != "deleted" || !observation.attachments.is_empty()
+        });
+    let has_history = history.clone().next().is_some();
     let text_width = ui
         .painter()
         .layout_no_wrap(row.saved.text.clone(), theme::regular(14.0), palette.text)
@@ -1109,7 +1106,7 @@ fn message_bubble(
                                 );
                                 theme::text(
                                     ui,
-                                    if deleted { "Deleted" } else { "Context" },
+                                    if deleted { &row.reason } else { "Context" },
                                     theme::medium(11.5),
                                     label_color,
                                 );
@@ -1134,7 +1131,7 @@ fn message_bubble(
                             if has_history {
                                 ui.add_space(5.0);
                                 ui.separator();
-                                for observation in &row.saved.history {
+                                for observation in history {
                                     observation_row(
                                         ui,
                                         &palette,
@@ -1171,15 +1168,9 @@ fn message_bubble(
                                         });
                                     }
                                 } else {
-                                    let sentinel = ui.add(
-                                        egui::Label::new(
-                                            RichText::new("Loading more history…")
-                                                .font(theme::regular(11.5))
-                                                .color(palette.secondary),
-                                        )
-                                        .wrap(),
-                                    );
-                                    if ui.is_rect_visible(sentinel.rect)
+                                    let sentinel =
+                                        Rect::from_min_size(ui.cursor().min, vec2(1.0, 1.0));
+                                    if ui.is_rect_visible(sentinel)
                                         && !app.deleted_history_loading.contains(&key)
                                     {
                                         actions.push(Action::LoadDeletedHistory {
@@ -1191,18 +1182,23 @@ fn message_bubble(
                                 }
                             }
                             ui.add_space(3.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if deleted {
-                                    small(ui, &palette, &row.reason);
-                                }
-                                let sent = crate::util::moment_stamp(app.locale, row.saved.sent_at);
+                            let sent = crate::util::moment_stamp(app.locale, row.saved.sent_at);
+                            let mut timing = format!("Sent {sent}");
+                            if let Some(received) =
+                                row.saved.deletion_received_at.filter(|_| deleted)
+                            {
+                                timing.push_str(&format!(
+                                    " · Deletion received {}",
+                                    crate::util::moment_stamp(app.locale, received)
+                                ));
+                            } else if !deleted {
                                 let saved =
                                     crate::util::moment_stamp(app.locale, row.saved.observed_at);
-                                small(ui, &palette, &format!("Sent {sent}"));
                                 if saved != sent {
-                                    small(ui, &palette, &format!("Saved {saved}"));
+                                    timing.push_str(&format!(" · Saved {saved}"));
                                 }
-                            });
+                            }
+                            small(ui, &palette, &timing);
                         });
                     })
                     .response
@@ -1241,17 +1237,19 @@ fn observation_row(
     exporting: bool,
     actions: &mut Vec<Action>,
 ) {
-    small(
-        ui,
-        palette,
-        &format!(
-            "{} · {}",
-            history_label(&observation.kind),
-            crate::util::moment_stamp(locale, observation.observed_at)
-        ),
-    );
-    if !observation.text.is_empty() {
-        body(ui, palette, &observation.text);
+    if observation.kind != "deleted" {
+        small(
+            ui,
+            palette,
+            &format!(
+                "{} · {}",
+                history_label(&observation.kind),
+                crate::util::moment_stamp(locale, observation.observed_at)
+            ),
+        );
+        if !observation.text.is_empty() {
+            body(ui, palette, &observation.text);
+        }
     }
     attachments(
         ui,
@@ -1383,6 +1381,91 @@ fn history_label(kind: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewport_preservation_does_not_undo_user_scrolling() {
+        fn frame(ctx: &egui::Context, wheel: f32, insert_context: bool) -> f32 {
+            let mut events = vec![egui::Event::PointerMoved(egui::pos2(200.0, 200.0))];
+            if wheel != 0.0 {
+                events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, wheel),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                });
+            }
+            let mut scroll_id = egui::Id::NULL;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 400.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut rows = Vec::new();
+                    let output = egui::ScrollArea::vertical()
+                        .id_salt("synthetic-deleted-scroll")
+                        .auto_shrink([false, false])
+                        .show_viewport(ui, |ui, viewport| {
+                            if insert_context {
+                                ui.add_space(80.0);
+                            }
+                            for index in 0..40 {
+                                let (rect, _) =
+                                    ui.allocate_exact_size(vec2(400.0, 60.0), Sense::hover());
+                                rows.push(("chat".into(), format!("message-{index}"), rect));
+                            }
+                            viewport.min.y
+                        });
+                    scroll_id = output.id;
+                    preserve_viewport(ui, egui::Id::new("synthetic-anchor"), &output, &rows);
+                },
+            );
+            output.textures_delta.clear();
+            egui::scroll_area::State::load(ctx, scroll_id)
+                .unwrap()
+                .offset
+                .y
+        }
+
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            frame(&ctx, 0.0, false);
+        }
+        frame(&ctx, -120.0, false);
+        for _ in 0..25 {
+            frame(&ctx, 0.0, false);
+        }
+        let down = frame(&ctx, 0.0, false);
+        assert!(
+            (down - 120.0).abs() < 1.0,
+            "wheel movement must remain after input ends: {down}"
+        );
+        frame(&ctx, 60.0, false);
+        for _ in 0..25 {
+            frame(&ctx, 0.0, false);
+        }
+        let up = frame(&ctx, 0.0, false);
+        assert!(
+            (up - 60.0).abs() < 1.0,
+            "reverse scrolling must remain: {up}"
+        );
+        frame(&ctx, -2.0, false);
+        for _ in 0..25 {
+            frame(&ctx, 0.0, false);
+        }
+        let fine = frame(&ctx, 0.0, false);
+        assert!(
+            (fine - up - 2.0).abs() < 0.1,
+            "small trackpad movements must not be cancelled: {fine}"
+        );
+        frame(&ctx, 0.0, true);
+        let refreshed = frame(&ctx, 0.0, true);
+        assert!(
+            (refreshed - fine - 80.0).abs() < 1.0,
+            "new context keeps the reading position: {refreshed}"
+        );
+    }
 
     #[test]
     fn deleted_and_context_bubbles_follow_theme_roles_with_readable_text() {

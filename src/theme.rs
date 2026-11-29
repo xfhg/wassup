@@ -892,6 +892,7 @@ fastframe_icons::icons! {
         Ban => "ban",
         Bell => "bell",
         BellOff => "bell-off",
+        Box => "box",
         Calendar => "calendar",
         Check => lucide "check",
         CheckCheck => "check-check",

@@ -533,7 +533,12 @@ pub enum VideoTick {
 
 /// The most group members whose pictures are decoded at once. Each has a decoder of its own; a new
 /// sender past the cap takes the place of the one that began first.
-const MAX_REMOTE_STREAMS: usize = 16;
+pub(crate) const MAX_REMOTE_STREAMS: usize = 16;
+
+// Incoming camera pictures may be rotated. Bound the RGB conversion in either orientation.
+fn receive_picture_fits(width: usize, height: usize) -> bool {
+    (1..=4096).contains(&width) && (1..=4096).contains(&height) && width * height <= 3840 * 2160
+}
 
 /// The largest a group member's picture is converted at, either way round.
 const TILE_PICTURE: (usize, usize) = (640, 360);
@@ -1379,7 +1384,7 @@ fn decode_remote(
                 match stream.decoder.decode(&frame.data) {
                     Ok(Some(decoded)) => {
                         let (width, height) = decoded.dimensions();
-                        if width == 0 || height == 0 {
+                        if !receive_picture_fits(width, height) {
                             continue;
                         }
                         diag.counters.decoded();
@@ -3588,6 +3593,15 @@ mod tests {
     }
 
     /// The pickers list what rodio reports, each device named and labelled.
+    #[test]
+    fn direct_camera_conversion_checks_dimensions_before_rgb() {
+        assert!(receive_picture_fits(2160, 3840));
+        assert!(receive_picture_fits(1280, 720));
+        assert!(!receive_picture_fits(4096, 4096));
+        assert!(!receive_picture_fits(8192, 1));
+        assert!(!receive_picture_fits(0, 1));
+    }
+
     #[test]
     fn the_audio_pickers_name_every_device() {
         let listed = super::devices();

@@ -1109,18 +1109,26 @@ fn gif_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
                             // tiles that are off screen. The still stays
                             // underneath while a preview decodes or fails.
                             let playing = gif.animated.as_ref().and_then(|path| {
-                                match crate::animation::frame_with_cache(
-                                    ui,
-                                    path,
-                                    rect,
-                                    true,
-                                    gif_animations(),
-                                ) {
+                                let frame = if gif.animated_source.is_some() {
+                                    crate::animation::gif_frame(ui, path, rect, gif_animations())
+                                } else {
+                                    crate::animation::frame_with_cache(
+                                        ui,
+                                        path,
+                                        rect,
+                                        true,
+                                        gif_animations(),
+                                    )
+                                };
+                                match frame {
                                     crate::animation::Frame::Ready(texture) => Some(texture),
                                     _ => None,
                                 }
                             });
                             if let Some(texture) = playing {
+                                if response.clicked() {
+                                    picked = Some(gif.clone());
+                                }
                                 egui::Image::from_texture(egui::load::SizedTexture::new(
                                     texture.id(),
                                     texture.size_vec2(),
@@ -1143,12 +1151,7 @@ fn gif_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
                                 );
                             }
                         }
-                        if response
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            picked = Some(gif.clone());
-                        }
+                        response.on_hover_cursor(egui::CursorIcon::PointingHand);
                     }
                 });
             }
@@ -1467,10 +1470,10 @@ fn sticker_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
         }
     }
     if let Some(path) = choices.send {
-        app.actions.push(Action::SendSticker(path));
+        app.picker_sticker_action(path, crate::model::ReceivedStickerUse::Send);
     }
     if let Some(path) = choices.save {
-        app.actions.push(Action::SaveSticker(path));
+        app.picker_sticker_action(path, crate::model::ReceivedStickerUse::Favorite);
     }
     if let Some(path) = choices.forget {
         app.actions.push(Action::ForgetSticker(path));
@@ -1479,11 +1482,10 @@ fn sticker_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
         app.actions.push(Action::RemoveRecentSticker(path));
     }
     if let Some((pack, sticker, member)) = choices.pack {
-        app.actions.push(Action::SetStickerPack {
-            pack,
+        app.picker_sticker_action(
             sticker,
-            member,
-        });
+            crate::model::ReceivedStickerUse::Pack { pack, member },
+        );
     }
     if let Some((name, dir)) = delete_pack {
         app.actions

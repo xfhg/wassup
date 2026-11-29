@@ -145,7 +145,8 @@ impl Worker {
             ),
             Command::SendFiles {
                 chat,
-                paths,
+                mut paths,
+                snapshots,
                 documents,
                 view_once,
                 caption,
@@ -155,7 +156,10 @@ impl Worker {
                 chat,
                 quoting,
                 Unsent::Files {
-                    paths,
+                    paths: {
+                        paths.retain(|path| !snapshots.iter().any(|file| file.path == *path));
+                        paths
+                    },
                     documents,
                     view_once,
                     caption,
@@ -395,7 +399,7 @@ mod tests {
         let peer = super::super::receipt_tests::PEER;
         worker.blocklist.ids = Some([peer.into()].into());
         let quoting = Some(crate::model::ReplyTarget::from("missing-quote"));
-        let mut sends = super::super::receipt_tests::reply_sends(quoting.clone());
+        let mut sends = super::super::receipt_tests::reply_sends(&mut worker, quoting.clone());
         sends.push((
             Command::SendLocation {
                 chat: peer.into(),
@@ -421,9 +425,11 @@ mod tests {
     async fn a_blocked_recipient_refuses_the_whole_forward_batch() {
         let (mut worker, events, _, _) = super::super::receipt_tests::worker();
         let group = "120363000000001@g.us";
+        worker.archive.ensure_chat(group, "Eligible group").unwrap();
         worker.blocklist.ids = Some([PEER.into()].into());
         worker
             .handle_command(Command::Forward {
+                folder: None,
                 from_chat: "15550004444@s.whatsapp.net".into(),
                 messages: vec!["forward-fixture".into()],
                 to_chats: vec![group.into(), PEER.into()],
@@ -442,6 +448,7 @@ mod tests {
         worker.blocklist.ids = Some([PEER.into()].into());
         worker
             .handle_command(Command::StickerMade {
+                session: worker.account_session,
                 result: Ok("fixture-made-sticker.webp".into()),
                 chat: Some(PEER.into()),
                 quoting: None,

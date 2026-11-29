@@ -1,5 +1,5 @@
 //! The navigation rail on the left of the chat list, as WhatsApp's desktop
-//! clients have it: Chats, Backroom, Calls and Deleted at the top; Starred, Archived and Locked
+//! clients have it: Chats, Calls and Deleted at the top; Starred, Backroom, Archived and Locked
 //! chats (while there are any), Settings and our own avatar (the account
 //! switcher) at the bottom. While the chat list is hidden, the chats'
 //! avatars fill the rail between the two, so every chat is still one click
@@ -204,6 +204,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
         }
         let bottom: Vec<Destination> = [
             Destination::Starred,
+            Destination::Backroom,
             Destination::Archived,
             Destination::Locked,
             Destination::Settings,
@@ -212,7 +213,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
         .filter(|destination| destination.offered(app))
         .collect();
         let foot = bottom.len() as f32 * (PLATE + GAP) + GAP + AVATAR + GAP;
-        let minimum = 4.0 * CELL
+        let minimum = 3.0 * CELL
             + foot
             + if hidden {
                 CELL + GAP + MIN_AVATARS
@@ -230,12 +231,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
                 // the content keeps its minimum height and scrolls instead
                 // of leaving the bottom buttons beyond the window.
                 ui.set_height(height);
-                for destination in [
-                    Destination::Chats,
-                    Destination::Backroom,
-                    Destination::Calls,
-                    Destination::Deleted,
-                ] {
+                for destination in [Destination::Chats, Destination::Calls, Destination::Deleted] {
                     destination_button(app, ui, &palette, destination, CELL);
                 }
                 if hidden {
@@ -343,7 +339,7 @@ fn destination_button(
             ),
         ),
         Destination::Backroom => (
-            Icon::LogOut,
+            Icon::Box,
             Stop::Backroom,
             gettext(app.locale, "Backroom").into_owned(),
         ),

@@ -486,31 +486,51 @@ fn sections(app: &App) -> Vec<Section> {
             "Opens the Locked tab on this computer. It hides chats, it does not encrypt them.",
         ),
         move |ui, app| {
-            // The buffer lives in egui memory: the hash is the only
-            // stored form, so there is nothing to read it back from.
-            let code_id = egui::Id::new("settings-chat-lock-code");
-            let mut code: String = ui.data_mut(|data| data.get_temp(code_id).unwrap_or_default());
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut code)
-                    .font(theme::regular(13.0))
-                    .text_color(palette.text)
-                    .desired_width(220.0)
-                    .hint_text(crate::i18n::gettext(app.locale, "Secret code"))
-                    .password(true),
-            );
-            if response.changed() {
-                let trimmed = code.trim().to_owned();
-                app.actions.push(Action::SetChatLockCode(Some(trimmed)));
-            }
-            if app.settings.chat_lock_code_hash.is_some()
-                && ui
-                    .small_button(crate::i18n::gettext(app.locale, "Clear"))
-                    .clicked()
-            {
-                code.clear();
-                app.actions.push(Action::SetChatLockCode(None));
-            }
-            ui.data_mut(|data| data.insert_temp(code_id, code));
+            let existing = app.settings.chat_lock_code_hash.is_some();
+            let locale = app.locale;
+            ui.vertical(|ui| {
+                if existing {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.folder_code_current)
+                            .desired_width(220.0)
+                            .password(true)
+                            .hint_text(crate::i18n::gettext(locale, "Current code")),
+                    );
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.folder_code_new)
+                        .desired_width(220.0)
+                        .password(true)
+                        .hint_text(crate::i18n::gettext(locale, "New code")),
+                );
+                ui.horizontal(|ui| {
+                    let ready = !existing || !app.folder_code_current.is_empty();
+                    let change = ui
+                        .add_enabled(
+                            ready && !app.folder_code_new.trim().is_empty(),
+                            egui::Button::new(crate::i18n::gettext(
+                                locale,
+                                if existing { "Change" } else { "Set code" },
+                            )),
+                        )
+                        .clicked();
+                    let remove = existing
+                        && ui
+                            .add_enabled(
+                                ready,
+                                egui::Button::new(crate::i18n::gettext(locale, "Remove")),
+                            )
+                            .clicked();
+                    if change || remove {
+                        let current = std::mem::take(&mut app.folder_code_current);
+                        let new = std::mem::take(&mut app.folder_code_new);
+                        app.actions.push(Action::SetChatLockCode {
+                            current,
+                            replacement: change.then_some(new),
+                        });
+                    }
+                });
+            });
         },
     );
 
@@ -713,7 +733,7 @@ fn sections(app: &App) -> Vec<Section> {
         .settings
         .proxy
         .is_empty()
-        .then(crate::proxy::for_whatsapp)
+        .then(|| crate::proxy::for_whatsapp().ok().flatten())
         .flatten();
     let description = match environment {
         Some(proxy) => {

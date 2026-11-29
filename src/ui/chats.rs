@@ -751,10 +751,7 @@ fn starred_list(app: &mut App, ui: &mut egui::Ui) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for entry in &app.starred {
-                if app
-                    .chat(&entry.message.chat)
-                    .is_some_and(|chat| chat.locked)
-                {
+                if app.chat(&entry.message.chat).is_none_or(|chat| chat.locked) {
                     continue;
                 }
                 starred_row(
@@ -1034,7 +1031,7 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
             ui,
             &palette,
             if app.show_backroom {
-                Icon::LogOut
+                Icon::Box
             } else {
                 Icon::MessageCircle
             },
@@ -2303,7 +2300,7 @@ fn context_menu(app: &mut App, ui: &mut egui::Ui, chat: &Chat, palette: &Palette
         if widgets::menu_item_enabled(
             ui,
             palette,
-            Some(Icon::LogOut),
+            Some(Icon::Box),
             label.as_ref(),
             app.backroom_loaded && app.backroom_pending.is_none(),
         ) {

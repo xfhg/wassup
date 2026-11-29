@@ -80,6 +80,13 @@ impl Proxy {
                 percent_decode(url.password().unwrap_or("")),
             )
         });
+        if (auth.is_some() || url.password().is_some())
+            && !host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        {
+            return Err("Proxy credentials require a local tunnel at a loopback IP address".into());
+        }
         let scheme_name = match scheme {
             Scheme::Http => "http",
             Scheme::Socks5 => "socks5",
@@ -318,100 +325,64 @@ fn bypassed(host: &str, no_proxy: &str) -> bool {
     })
 }
 
-pub(crate) fn from_env(host: &str) -> Option<Proxy> {
-    let no_proxy = std::env::var("NO_PROXY")
-        .or_else(|_| std::env::var("no_proxy"))
-        .unwrap_or_default();
-    if bypassed(host, &no_proxy) {
-        return None;
-    }
-    ENV_VARS
-        .iter()
-        .filter_map(|name| std::env::var(name).ok())
-        .find(|value| !value.trim().is_empty())
-        .and_then(|value| match Proxy::parse(&value) {
-            Ok(proxy) => Some(proxy),
-            Err(error) => {
-                log::warn!("ignoring the proxy environment variable: {error}");
-                None
-            }
-        })
-}
-
-struct Configured {
-    setting: String,
-    agent: Option<ureq::Agent>,
-}
-
-fn configured() -> &'static RwLock<Configured> {
-    static CONFIGURED: OnceLock<RwLock<Configured>> = OnceLock::new();
-    CONFIGURED.get_or_init(|| {
-        RwLock::new(Configured {
-            setting: String::new(),
-            agent: None,
-        })
-    })
-}
-
-/// Applies the Settings value. An invalid value is ignored, so Settings
-/// validates before saving.
-pub fn configure(setting: &str) {
-    let mut configured = configured().write().unwrap_or_else(|e| e.into_inner());
-    if configured.setting != setting.trim() {
-        configured.setting = setting.trim().to_owned();
-        configured.agent = None;
-    }
-}
-
-/// The proxy chosen in Settings, if any.
-pub fn from_settings() -> Option<Proxy> {
+/// Resolve the route for this destination. Invalid configuration is a connection error.
+pub(crate) fn route(host: &str) -> Result<Option<Proxy>, String> {
     let setting = configured()
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .setting
         .clone();
-    (!setting.is_empty())
-        .then(|| Proxy::parse(&setting).ok())
-        .flatten()
+    let environment = ENV_VARS
+        .iter()
+        .chain(["HTTP_PROXY", "http_proxy"].iter())
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|value| !value.trim().is_empty());
+    let exemptions = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .unwrap_or_default();
+    configured_route(host, &setting, environment.as_deref(), &exemptions)
 }
 
-/// The proxy for the WhatsApp connection: Settings, then the environment.
-pub fn for_whatsapp() -> Option<Proxy> {
-    from_settings().or_else(|| from_env("web.whatsapp.com"))
-}
-
-/// The ureq proxy: Settings, then the environment's proxy variables.
-pub fn ureq_proxy() -> Option<ureq::Proxy> {
-    match from_settings().map(|proxy| ureq::Proxy::new(&proxy.url)) {
-        Some(Ok(proxy)) => Some(proxy),
-        Some(Err(error)) => {
-            log::warn!("the proxy is not usable for downloads: {error}");
-            None
-        }
-        None => ureq::Proxy::try_from_env(),
+fn configured_route(
+    host: &str,
+    setting: &str,
+    environment: Option<&str>,
+    exemptions: &str,
+) -> Result<Option<Proxy>, String> {
+    if !setting.is_empty() {
+        return Proxy::parse(setting).map(Some);
     }
+    let proxy = environment.map(Proxy::parse).transpose()?;
+    Ok(if bypassed(host, exemptions) {
+        None
+    } else {
+        proxy
+    })
 }
 
-/// A shared HTTP agent that uses [`ureq_proxy`].
-pub fn agent() -> ureq::Agent {
-    if let Some(agent) = &configured().read().unwrap_or_else(|e| e.into_inner()).agent {
-        return agent.clone();
-    }
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .proxy(ureq_proxy())
+fn configured() -> &'static RwLock<String> {
+    static CONFIGURED: OnceLock<RwLock<String>> = OnceLock::new();
+    CONFIGURED.get_or_init(Default::default)
+}
+
+pub fn configure(setting: &str) {
+    *configured().write().unwrap_or_else(|e| e.into_inner()) = setting.trim().to_owned();
+}
+
+pub fn for_whatsapp() -> Result<Option<Proxy>, String> {
+    route("web.whatsapp.com")
+}
+
+pub fn ureq_proxy(host: &str) -> Result<Option<ureq::Proxy>, String> {
+    route(host)?
+        .map(|p| ureq::Proxy::new(&p.url).map_err(|_| "Unusable proxy configuration".to_owned()))
+        .transpose()
+}
+
+pub fn agent(host: &str) -> Result<ureq::Agent, String> {
+    Ok(ureq::Agent::config_builder()
+        .proxy(ureq_proxy(host)?)
         .build()
-        .into();
-    configured()
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .agent = Some(agent.clone());
-    agent
-}
-
-/// The Settings proxy as a reqwest proxy. reqwest reads the environment
-/// itself when this is `None`.
-pub fn reqwest_proxy() -> Option<reqwest::Proxy> {
-    from_settings().and_then(|proxy| reqwest::Proxy::all(&proxy.url).ok())
+        .into())
 }
 
 /// Opens the WhatsApp WebSocket through a proxy.
@@ -467,6 +438,33 @@ mod tests {
         assert!(Proxy::parse("ftp://proxy.lan").is_err());
         assert!(Proxy::parse("http://proxy.lan/path").is_err());
         assert!(Proxy::parse("").is_err());
+    }
+
+    #[test]
+    fn remote_credentials_in_settings_or_environment_never_fall_back_to_direct() {
+        for remote in [
+            "http://user:test@127.0.0.1.example:8080",
+            "socks5h://user:test@localhost",
+            "http://user:test@[2001:db8::1]",
+        ] {
+            assert!(configured_route("page.example", remote, None, "*").is_err());
+            assert!(configured_route("page.example", "", Some(remote), "*").is_err());
+        }
+        assert!(
+            configured_route("page.example", "", Some("http://user:test@[::1]:8080"), "")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            configured_route(
+                "page.example",
+                "",
+                Some("http://proxy.example:8080"),
+                "page.example"
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 
     #[test]

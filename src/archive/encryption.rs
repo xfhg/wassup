@@ -32,7 +32,24 @@ pub(super) fn key_for(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
         .build("local.wassup.archive", &identity_for(parent)?, None)
         .map_err(keyring_error)
         .context("The OS keyring could not open Wassup's archive key")?;
+    #[cfg(test)]
+    key_requests(path).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     key_from_entry(path, &entry)
+}
+
+#[cfg(test)]
+fn key_requests(path: &Path) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock, atomic::AtomicUsize};
+    static REQUESTS: OnceLock<Mutex<HashMap<std::path::PathBuf, Arc<AtomicUsize>>>> =
+        OnceLock::new();
+    REQUESTS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap()
+        .entry(path.to_path_buf())
+        .or_default()
+        .clone()
 }
 
 /// Copies the keyring entry when an archive moves to another folder.
@@ -364,6 +381,90 @@ pub(super) fn open(path: &Path, key: &[u8; 32]) -> Result<Connection> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_sqlcipher_opens_previous_engine_fixture() {
+        let dir = directory();
+        let path = dir.path().join("existing.db");
+        std::fs::write(
+            &path,
+            include_bytes!("../../tests/fixtures/legacy-sqlcipher-4.14.fixture"),
+        )
+        .unwrap();
+        assert!(read_only(&path, &[0x43; 32]).is_err());
+        let db = read_only(&path, &[0x42; 32]).unwrap();
+        let text = |query| {
+            db.query_row(query, [], |row| row.get::<_, String>(0))
+                .unwrap()
+        };
+        assert_eq!(text("SELECT sqlite_version()"), "3.54.1");
+        assert!(text("PRAGMA cipher_version").starts_with("4.20.0"));
+        assert_eq!(text("PRAGMA integrity_check"), "ok");
+        assert_eq!(
+            db.query_row("SELECT value FROM synthetic_fixture", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            42
+        );
+    }
+
+    #[test]
+    fn background_readers_reuse_the_account_key_without_keyring_requests() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::archive::Archive;
+
+        let directory = directory();
+        let path = directory.path().join("archive.db");
+        drop(Archive::open(&path).unwrap());
+        let requests = key_requests(&path);
+        let before = requests.load(Ordering::Relaxed);
+        let archive = Archive::open(&path).unwrap();
+        assert_eq!(requests.load(Ordering::Relaxed), before + 1);
+        archive.ensure_chat("fixture", "Synthetic chat").unwrap();
+        let reader = archive.reader().unwrap();
+        let key = std::sync::Arc::downgrade(&reader.key);
+
+        let entry = platform_store()
+            .unwrap()
+            .build(
+                "local.wassup.archive",
+                &identity_for(directory.path()).unwrap(),
+                None,
+            )
+            .unwrap();
+        entry
+            .as_any()
+            .downcast_ref::<keyring_core::mock::Cred>()
+            .unwrap()
+            .set_error(keyring_core::Error::PlatformFailure(Box::new(
+                std::io::Error::other("locked"),
+            )));
+        std::thread::scope(|scope| {
+            for index in 0..4 {
+                let reader = reader.clone();
+                let target = directory.path().join(format!("export-{index}.txt"));
+                scope.spawn(move || {
+                    let archive = reader.open().unwrap();
+                    assert_eq!(
+                        archive.chat("fixture").unwrap().unwrap().name,
+                        "Synthetic chat"
+                    );
+                    archive
+                        .export_chat("fixture", &target, false, &AtomicBool::new(false), |_| {})
+                        .unwrap();
+                });
+            }
+        });
+        assert_eq!(requests.load(Ordering::Relaxed), before + 1);
+        // The denied access remains pending: no background reader consumed it.
+        assert!(Archive::open(&path).is_err());
+        assert_eq!(requests.load(Ordering::Relaxed), before + 2);
+        drop(archive);
+        assert!(key.upgrade().is_some());
+        drop(reader);
+        assert!(key.upgrade().is_none());
+    }
 
     fn directory() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()

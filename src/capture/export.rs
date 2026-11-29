@@ -142,7 +142,7 @@ impl Capture {
         sync_directory(&output.join("media"))?;
         sync_directory(output)?;
         check_cancelled(cancelled)?;
-        publish_directory(output, destination)?;
+        publish_exclusive(output, destination)?;
         sync_directory(&parent)?;
         Ok(())
     }
@@ -347,7 +347,7 @@ impl Capture {
         check_cancelled(cancelled)?;
         sync_directory(output)?;
         check_cancelled(cancelled)?;
-        publish_directory(output, destination)?;
+        publish_exclusive(output, destination)?;
         sync_directory(&parent)?;
         Ok(())
     }
@@ -454,7 +454,7 @@ fn markdown_link_path(path: &str) -> String {
 
 /// rename with exclusive publication: never replace even an empty folder.
 #[cfg(target_os = "macos")]
-fn publish_directory(source: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn publish_exclusive(source: &Path, destination: &Path) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let source = std::ffi::CString::new(source.as_os_str().as_bytes())?;
     let destination = std::ffi::CString::new(destination.as_os_str().as_bytes())?;
@@ -467,7 +467,7 @@ fn publish_directory(source: &Path, destination: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn publish_directory(source: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn publish_exclusive(source: &Path, destination: &Path) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let source = std::ffi::CString::new(source.as_os_str().as_bytes())?;
     let destination = std::ffi::CString::new(destination.as_os_str().as_bytes())?;
@@ -487,8 +487,12 @@ fn publish_directory(source: &Path, destination: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn publish_directory(source: &Path, destination: &Path) -> Result<()> {
-    fs::rename(source, destination)?;
+pub(crate) fn publish_exclusive(source: &Path, destination: &Path) -> Result<()> {
+    if source.is_dir() {
+        fs::rename(source, destination)?;
+    } else {
+        tempfile::TempPath::try_from_path(source)?.persist_noclobber(destination)?;
+    }
     Ok(())
 }
 
@@ -522,6 +526,7 @@ mod deleted_export_tests {
                     observed_on_whatsapp: true,
                     send_accepted: false,
                     deletion_observed: deleted,
+                    deletion_received_at: None,
                     source: "synthetic".into(),
                     markdown_path: PathBuf::new(),
                     attachments: Vec::new(),

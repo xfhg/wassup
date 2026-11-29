@@ -18,6 +18,7 @@ use egui::{ColorImage, TextureHandle, TextureOptions};
 const MAX_WIDTH: u32 = 320;
 /// Maximum frames kept per animation.
 const MAX_FRAMES: usize = 150;
+const MAX_CLIP_BYTES: usize = 24 * 1024 * 1024;
 /// Time an unseen animation remains decoded.
 const IDLE: Duration = Duration::from_secs(20);
 /// A playing animation not drawn within this window has left the viewport.
@@ -92,7 +93,7 @@ type Delivery = (PathBuf, Option<Decoded>, bool);
 
 /// Decoded frames waiting for texture upload.
 #[derive(Clone, Default)]
-struct Inbox(Arc<Mutex<Vec<Delivery>>>);
+struct Inbox(Arc<Mutex<Vec<Delivery>>>, Arc<std::sync::atomic::AtomicU64>);
 
 fn cache(ctx: &egui::Context) -> Cache {
     cache_for(ctx, egui::Id::new("default"))
@@ -143,7 +144,12 @@ pub fn frame_with_cache(
     animate: bool,
     scope: egui::Id,
 ) -> Frame {
-    frame_inner(ui, path, rect, animate, scope)
+    frame_inner(ui, path, rect, animate, scope, false)
+}
+
+/// A selectable GIF must decode the immutable snapshot identified by its cache name.
+pub(crate) fn gif_frame(ui: &egui::Ui, path: &Path, rect: egui::Rect, scope: egui::Id) -> Frame {
+    frame_inner(ui, path, rect, true, scope, true)
 }
 
 fn frame_inner(
@@ -152,6 +158,7 @@ fn frame_inner(
     rect: egui::Rect,
     animate: bool,
     scope: egui::Id,
+    verified_gif: bool,
 ) -> Frame {
     // ScrollArea still lays out clipped rows. They must neither start decoders
     // nor keep the window repainting while their pixels are off screen.
@@ -270,7 +277,7 @@ fn frame_inner(
             if !playing.complete {
                 // Keep showing the poster while the other frames decode.
                 if !playing.upgrading {
-                    match start_decode(ctx, &inbox, path, true) {
+                    match start_decode(ctx, &inbox, path, true, verified_gif) {
                         Start::Started => playing.upgrading = true,
                         Start::Busy => {
                             ctx.request_repaint_after(Duration::from_millis(150));
@@ -306,7 +313,7 @@ fn frame_inner(
         }
         Some(Entry::Decoding) => Frame::Pending,
         Some(Entry::Failed) => Frame::Unavailable,
-        None => match start_decode(ctx, &inbox, path, animate) {
+        None => match start_decode(ctx, &inbox, path, animate, verified_gif) {
             Start::Started => {
                 animations
                     .entries
@@ -346,7 +353,9 @@ pub fn release(ctx: &egui::Context, scope: egui::Id) {
     let mut animations = cache.0.lock().unwrap_or_else(|p| p.into_inner());
     animations.entries.clear();
     animations.idle.clear();
-    inbox.0.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    let mut pending = inbox.0.lock().unwrap_or_else(|p| p.into_inner());
+    inbox.1.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    pending.clear();
 }
 
 /// How many files a scope holds, with one placed there first when `seed`.
@@ -370,11 +379,23 @@ enum Start {
 
 /// Decodes `path` on a thread, every frame when `all` and otherwise only the
 /// poster, and delivers the result to `inbox`.
-fn start_decode(ctx: &egui::Context, inbox: &Inbox, path: &Path, all: bool) -> Start {
-    if DECODING.load(std::sync::atomic::Ordering::Acquire) >= MAX_DECODERS {
+fn start_decode(
+    ctx: &egui::Context,
+    inbox: &Inbox,
+    path: &Path,
+    all: bool,
+    verified_gif: bool,
+) -> Start {
+    use std::sync::atomic::Ordering;
+    if DECODING
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count < MAX_DECODERS).then_some(count + 1)
+        })
+        .is_err()
+    {
         return Start::Busy;
     }
-    DECODING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let generation = inbox.1.load(Ordering::Acquire);
     let slot = DecodeSlot;
     let file = path.to_path_buf();
     let ctx = ctx.clone();
@@ -385,14 +406,20 @@ fn start_decode(ctx: &egui::Context, inbox: &Inbox, path: &Path, all: bool) -> S
         .spawn(move || {
             let _slot = slot;
             // Convert decoder panics to failed results.
-            let decoded =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode(&file, limit)))
-                    .unwrap_or(None);
-            inbox
-                .0
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push((file, decoded, all));
+            let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if verified_gif {
+                    return decode_gif_snapshot(&file, limit);
+                }
+                decode_unless(&file, limit, &|| {
+                    inbox.1.load(Ordering::Acquire) != generation
+                })
+            }))
+            .unwrap_or(None);
+            let mut pending = inbox.0.lock().unwrap_or_else(|p| p.into_inner());
+            if inbox.1.load(Ordering::Acquire) != generation {
+                return;
+            }
+            pending.push((file, decoded, all));
             ctx.request_repaint();
         });
     if spawned.is_err() {
@@ -421,21 +448,13 @@ pub fn can_play_video() -> bool {
     true
 }
 
-/// Whether `ffmpeg` is available for other MP4 codecs.
-fn ffmpeg_present() -> bool {
-    static KNOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *KNOWN.get_or_init(|| {
-        Command::new("ffmpeg")
-            .arg("-version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-    })
+#[cfg(test)]
+fn decode(path: &Path, limit: usize) -> Option<Decoded> {
+    decode_unless(path, limit, &|| false)
 }
 
-/// Decodes up to `limit` frames.
-fn decode(path: &Path, limit: usize) -> Option<Decoded> {
+fn decode_unless(path: &Path, limit: usize, cancelled: &dyn Fn() -> bool) -> Option<Decoded> {
+    let limit = limit.min(MAX_FRAMES);
     let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -448,12 +467,12 @@ fn decode(path: &Path, limit: usize) -> Option<Decoded> {
         }
         "webp" | "gif" => decode_image(path, &extension, limit),
         "was" => crate::lottie::decode(path, limit).map(|frames| Decoded { frames }),
-        _ => decode_video(path, limit),
+        _ => decode_video(path, limit, cancelled),
     }
 }
 
 /// Strict source dimensions plus a decoder allocation allowance, applied before decoding.
-fn image_limits() -> image::Limits {
+pub(crate) fn image_limits() -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_SIDE);
     limits.max_image_height = Some(MAX_IMAGE_SIDE);
@@ -475,7 +494,7 @@ fn image_source(path: &Path) -> Option<Vec<u8>> {
 }
 
 /// Header parsing enforces dimensions before the image or WebP canvas is allocated.
-fn image_reader(bytes: &[u8]) -> Option<image::ImageReader<std::io::Cursor<&[u8]>>> {
+pub(crate) fn image_reader(bytes: &[u8]) -> Option<image::ImageReader<std::io::Cursor<&[u8]>>> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -511,9 +530,11 @@ fn decode_image(path: &Path, extension: &str, limit: usize) -> Option<Decoded> {
     }
     let file = std::fs::File::open(path).ok()?;
     let reader = std::io::BufReader::new(file);
-    let frames = image::codecs::gif::GifDecoder::new(reader)
-        .ok()?
-        .into_frames();
+    let mut decoder = image::codecs::gif::GifDecoder::new(reader).ok()?;
+    image::ImageDecoder::set_limits(&mut decoder, image_limits()).ok()?;
+    let (width, height) = image::ImageDecoder::dimensions(&decoder);
+    let limit = limit.min(preview_frame_limit(width, height, MAX_CLIP_BYTES)?);
+    let frames = decoder.into_frames();
     let mut decoded = Vec::new();
     for frame in frames.take(limit) {
         let frame = frame.ok()?;
@@ -535,6 +556,7 @@ fn decode_webp(path: &Path, limit: usize) -> Option<Decoded> {
     image_reader(&bytes)?.into_dimensions().ok()?;
     let decoder = webp_animation::Decoder::new(&bytes).ok()?;
     let (width, height) = decoder.dimensions();
+    let limit = limit.min(preview_frame_limit(width, height, MAX_CLIP_BYTES)?);
     let mut decoded = Vec::new();
     let mut previous = 0i64;
     // A second frame tells an animation from a still, even for a poster.
@@ -562,27 +584,38 @@ fn decode_webp(path: &Path, limit: usize) -> Option<Decoded> {
 }
 
 fn to_color_image(image: &image::RgbaImage) -> ColorImage {
-    let image = if image.width() > MAX_WIDTH {
-        let height = (image.height() * MAX_WIDTH / image.width()).max(1);
-        image::imageops::resize(
-            image,
-            MAX_WIDTH,
-            height,
-            image::imageops::FilterType::Triangle,
-        )
-    } else {
-        image.clone()
-    };
-    ColorImage::from_rgba_unmultiplied(
-        [image.width() as usize, image.height() as usize],
-        image.as_raw(),
-    )
+    let (w, h) = preview_size(image.width(), image.height());
+    if (w, h) != image.dimensions() {
+        let small = image::imageops::resize(image, w, h, image::imageops::FilterType::Triangle);
+        return ColorImage::from_rgba_unmultiplied([w as usize, h as usize], small.as_raw());
+    }
+    ColorImage::from_rgba_unmultiplied([w as usize, h as usize], image.as_raw())
+}
+
+fn preview_size(width: u32, height: u32) -> (u32, u32) {
+    let side = width.max(height);
+    if side <= MAX_WIDTH {
+        return (width, height);
+    }
+    let scale = |n| ((u64::from(n) * u64::from(MAX_WIDTH) / u64::from(side)) as u32).max(1);
+    (scale(width), scale(height))
+}
+
+fn preview_frame_limit(width: u32, height: u32, budget: usize) -> Option<usize> {
+    let (w, h) = preview_size(width, height);
+    budget.checked_div((w as usize) * (h as usize) * 4)
 }
 
 /// Decodes MP4 to scaled RGBA frames with `ffmpeg`.
-fn decode_video(path: &Path, limit: usize) -> Option<Decoded> {
+fn decode_video(path: &Path, limit: usize, cancelled: &dyn Fn() -> bool) -> Option<Decoded> {
     // Decode WhatsApp's H.264 MP4s in-process and use ffmpeg for other codecs.
-    decode_mp4(path, limit).or_else(|| decode_with_ffmpeg(path, limit))
+    decode_mp4(path, limit).or_else(|| decode_with_ffmpeg(path, limit, cancelled))
+}
+
+fn decode_gif_snapshot(path: &Path, limit: usize) -> Option<Decoded> {
+    let bytes = crate::gif::read_verified(path.parent()?, path)?;
+    let size = bytes.len() as u64;
+    decode_mp4_from(std::io::Cursor::new(bytes), size, limit)
 }
 
 /// Decodes an MP4 video track in-process.
@@ -598,12 +631,30 @@ fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
     size: u64,
     limit: usize,
 ) -> Option<Decoded> {
+    if size > MAX_IMAGE_BYTES {
+        return None;
+    }
     let mut mp4 = mp4::Mp4Reader::read_header(reader, size).ok()?;
     let (track_id, timescale, shift, end, sps, pps, count) = {
         let track = mp4
             .tracks()
             .values()
             .find(|track| track.track_type().ok() == Some(mp4::TrackType::Video))?;
+        let samples = &track.trak.mdia.minf.stbl.stsz;
+        let sample_excess = |length: &u32| u64::from(*length) > size.min(16 * 1024 * 1024);
+        if track.width() == 0
+            || track.height() == 0
+            || u32::from(track.width().max(track.height())) > MAX_IMAGE_SIDE
+            || sample_excess(&samples.sample_size)
+            || samples.sample_sizes.iter().any(sample_excess)
+            || track.trafs.iter().any(|t| {
+                t.trun
+                    .as_ref()
+                    .is_none_or(|run| run.sample_sizes.iter().any(sample_excess))
+            })
+        {
+            return None;
+        }
         (
             track.track_id(),
             u64::from(track.timescale().max(1)),
@@ -625,6 +676,7 @@ fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
     )
     .ok()?;
     let mut images = Vec::new();
+    let mut bytes_left = MAX_CLIP_BYTES;
     // Presentation times of the samples fed. H.264 returns frames in display
     // order, so sorting these lines them up with the images.
     let mut times: Vec<i64> = Vec::new();
@@ -634,7 +686,7 @@ fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
     push_annex_b(&mut parameters, &pps);
     let _ = decoder.decode(&parameters);
     let mut truncated = false;
-    for sample_id in 1..=count {
+    for sample_id in 1..=count.min(MAX_FRAMES as u32 * 4) {
         if images.len() >= limit {
             truncated = true;
             break;
@@ -645,9 +697,11 @@ fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
         times.push(sample.start_time as i64 + i64::from(sample.rendering_offset));
         let mut annex_b = Vec::with_capacity(sample.bytes.len() + 16);
         avcc_to_annex_b(&mut annex_b, &sample.bytes);
-        if let Ok(Some(yuv)) = decoder.decode(&annex_b)
-            && let Some(image) = frame_of(&yuv)
-        {
+        if let Ok(Some(yuv)) = decoder.decode(&annex_b) {
+            let Some(image) = frame_of(&yuv, &mut bytes_left) else {
+                truncated = true;
+                break;
+            };
             images.push(image);
         }
     }
@@ -657,9 +711,11 @@ fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
                 truncated = true;
                 break;
             }
-            if let Some(image) = frame_of(yuv) {
-                images.push(image);
-            }
+            let Some(image) = frame_of(yuv, &mut bytes_left) else {
+                truncated = true;
+                break;
+            };
+            images.push(image);
         }
     }
     if images.is_empty() {
@@ -735,7 +791,7 @@ pub(crate) fn poster(bytes: &[u8]) -> Option<Poster> {
 /// Frame `index` of a video (or its last, if shorter), for demo posters.
 #[cfg(any(test, feature = "demo"))]
 pub(crate) fn video_frame(path: &Path, index: usize) -> Option<ColorImage> {
-    decode_video(path, index + 1)?
+    decode_video(path, (index + 1).min(MAX_FRAMES), &|| false)?
         .frames
         .pop()
         .map(|(image, _)| image)
@@ -753,14 +809,31 @@ fn enforce_budget(animations: &mut Animations, path: &Path, now: Instant) {
             _ => 0,
         })
         .sum();
-    while resident > MAX_RESIDENT_FRAMES {
+    let texture_bytes = |playing: &Playing| {
+        playing
+            .frames
+            .iter()
+            .map(|(texture, _)| texture.byte_size())
+            .sum::<usize>()
+    };
+    let mut bytes: usize = animations
+        .entries
+        .values()
+        .filter_map(|entry| match entry {
+            Entry::Ready(p) => Some(texture_bytes(p)),
+            _ => None,
+        })
+        .sum();
+    while resident > MAX_RESIDENT_FRAMES || bytes > MAX_IMAGE_BYTES as usize {
+        let over_bytes = bytes > MAX_IMAGE_BYTES as usize;
+
         let victim = animations
             .entries
             .iter()
             .filter(|(entry_path, entry)| {
                 entry_path.as_path() != path
                     && matches!(entry, Entry::Ready(playing)
-                        if !playing.animating
+                        if over_bytes || !playing.animating
                             || now.duration_since(playing.last_drawn) >= VISIBLE)
             })
             .min_by_key(|(entry_path, entry)| match entry {
@@ -777,6 +850,7 @@ fn enforce_budget(animations: &mut Animations, path: &Path, now: Instant) {
         };
         match animations.entries.get_mut(&victim) {
             Some(Entry::Ready(playing)) if !playing.animating && playing.frames.len() > 1 => {
+                bytes -= texture_bytes(playing) - playing.frames[0].0.byte_size();
                 resident -= playing.frames.len() - 1;
                 playing.total = playing.frames[0].1;
                 playing.frames.truncate(1);
@@ -784,6 +858,7 @@ fn enforce_budget(animations: &mut Animations, path: &Path, now: Instant) {
                 playing.upgrading = false;
             }
             Some(Entry::Ready(playing)) => {
+                bytes -= texture_bytes(playing);
                 resident -= playing.frames.len();
                 animations.entries.remove(&victim);
             }
@@ -795,29 +870,19 @@ fn enforce_budget(animations: &mut Animations, path: &Path, now: Instant) {
 }
 
 /// Converts and scales one decoded frame.
-fn frame_of(yuv: &openh264::decoder::DecodedYUV<'_>) -> Option<ColorImage> {
+fn frame_of(yuv: &openh264::decoder::DecodedYUV<'_>, bytes_left: &mut usize) -> Option<ColorImage> {
     use openh264::formats::YUVSource;
 
     let (width, height) = yuv.dimensions();
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || width.max(height) > MAX_IMAGE_SIDE as usize {
         return None;
     }
-    let mut rgba = vec![0u8; width * height * 4];
+    let (w, h) = preview_size(width as u32, height as u32);
+    *bytes_left = bytes_left.checked_sub((w * h * 4) as usize)?;
+    let mut rgba = vec![0u8; width.checked_mul(height)?.checked_mul(4)?];
     yuv.write_rgba8(&mut rgba);
     let image = image::RgbaImage::from_raw(width as u32, height as u32, rgba)?;
-    let out_width = (width as u32).min(MAX_WIDTH);
-    let out_height = ((height as u64 * out_width as u64 / width as u64) as u32).max(1);
-    let scaled = if out_width == width as u32 {
-        image
-    } else {
-        image::imageops::resize(
-            &image,
-            out_width,
-            out_height,
-            image::imageops::FilterType::Triangle,
-        )
-    };
-    Some(to_color_image(&scaled))
+    Some(to_color_image(&image))
 }
 
 /// Media time an MP4's edit list starts showing from, in track time units.
@@ -857,74 +922,257 @@ pub(crate) fn avcc_to_annex_b(out: &mut Vec<u8>, sample: &[u8]) {
     }
 }
 
-fn decode_with_ffmpeg(path: &Path, limit: usize) -> Option<Decoded> {
-    if !ffmpeg_present() {
+/// Run a bounded local media reader. Its owner always kills and reaps it on
+/// cancellation, timeout, excess output or a reader error.
+fn read_child<T: Send>(
+    cmd: &mut Command,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+    read: impl FnOnce(std::process::ChildStdout) -> Option<T> + Send,
+) -> Option<T> {
+    if cancelled() {
         return None;
     }
-    let probe = Command::new("ffprobe")
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let start = Instant::now();
+    std::thread::scope(|scope| {
+        let stop = |child: &mut std::process::Child| {
+            #[cfg(unix)]
+            // The child leads a private process group, including any codec helpers
+            // that inherited the output pipe and could keep the reader blocked.
+            unsafe {
+                libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        };
+        let Ok(reader) = std::thread::Builder::new()
+            .name("media-pipe".into())
+            .spawn_scoped(scope, move || read(stdout))
+        else {
+            stop(&mut child);
+            return None;
+        };
+        loop {
+            if cancelled() || start.elapsed() >= timeout {
+                stop(&mut child);
+                return None;
+            }
+            // Keep the child unreaped until stdout closes. Its process ID still
+            // identifies our group if a helper outlives the process that started it.
+            if reader.is_finished() {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        return status
+                            .success()
+                            .then(|| reader.join().ok().flatten())
+                            .flatten();
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        stop(&mut child);
+                        return None;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    })
+}
+
+fn decode_with_ffmpeg(path: &Path, limit: usize, cancelled: &dyn Fn() -> bool) -> Option<Decoded> {
+    let path = std::fs::canonicalize(path).ok()?;
+    if !path.is_file() || limit == 0 {
+        return None;
+    }
+    // Both tools must treat the input as one local movie. In particular a
+    // playlist disguised as MP4 cannot cause another file or URL to open.
+    let input = [
+        "-v",
+        "error",
+        "-max_alloc",
+        "67108864",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        "mov",
+        "-enable_drefs",
+        "0",
+        "-use_absolute_path",
+        "0",
+        "-threads",
+        "1",
+        "-max_pixels",
+        "16777216",
+    ];
+    let mut probe = Command::new("ffprobe");
+    probe
+        .args(input)
         .args([
-            "-v",
-            "error",
             "-select_streams",
             "v:0",
             "-show_entries",
             "stream=width,height",
             "-of",
             "csv=p=0",
+            "-i",
         ])
-        .arg(path)
-        .output()
-        .ok()?;
-    let dimensions = String::from_utf8_lossy(&probe.stdout);
-    let mut parts = dimensions.trim().split(',');
-    let width: u32 = parts.next()?.trim().parse().ok()?;
-    let height: u32 = parts.next()?.trim().parse().ok()?;
-    if width == 0 || height == 0 {
+        .arg(&path);
+    let dims = read_child(&mut probe, Duration::from_secs(3), cancelled, |out| {
+        let mut text = String::new();
+        out.take(129).read_to_string(&mut text).ok()?;
+        (text.len() <= 128).then_some(text)
+    })?;
+    let (width, height) = dims.trim().split_once(',')?;
+    let (width, height) = (width.parse::<u32>().ok()?, height.parse::<u32>().ok()?);
+    if width == 0 || height == 0 || width.max(height) > MAX_IMAGE_SIDE {
         return None;
     }
-    let out_width = width.min(MAX_WIDTH);
-    // Use even dimensions and preserve aspect ratio.
-    let out_height = ((height as u64 * out_width as u64 / width as u64) as u32).max(2) & !1;
-    let fps = 15u32;
-    let mut child = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
+    let (w, h) = preview_size(width, height);
+    let limit = limit
+        .min(MAX_FRAMES)
+        .min(preview_frame_limit(w, h, MAX_CLIP_BYTES)?);
+    let mut ffmpeg = Command::new("ffmpeg");
+    ffmpeg
+        .arg("-nostdin")
+        .args(input)
+        .arg("-i")
         .arg(path)
         .args([
+            "-map",
+            "0:v:0",
             "-an",
+            "-sn",
+            "-dn",
+            "-frames:v",
+            &limit.to_string(),
             "-vf",
-            &format!("fps={fps},scale={out_width}:{out_height}"),
+            &format!("fps=15,scale={w}:{h}"),
             "-f",
             "rawvideo",
             "-pix_fmt",
             "rgba",
             "pipe:1",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .stdin(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let frame_bytes = (out_width * out_height * 4) as usize;
-    let mut frames = Vec::new();
-    let delay = Duration::from_millis(1000 / u64::from(fps));
-    let mut buffer = vec![0u8; frame_bytes];
-    while frames.len() < limit {
-        if stdout.read_exact(&mut buffer).is_err() {
-            break;
-        }
-        frames.push((
-            ColorImage::from_rgba_unmultiplied([out_width as usize, out_height as usize], &buffer),
-            delay,
-        ));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    (!frames.is_empty()).then_some(Decoded { frames })
+        ]);
+    read_child(
+        &mut ffmpeg,
+        Duration::from_secs(10),
+        cancelled,
+        move |mut out| {
+            let mut frames = Vec::new();
+            let mut frame = vec![0u8; (w * h * 4) as usize];
+            while frames.len() < limit && out.read_exact(&mut frame).is_ok() {
+                frames.push((
+                    ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &frame),
+                    Duration::from_millis(1000 / 15),
+                ));
+            }
+            (!frames.is_empty()).then_some(Decoded { frames })
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gif_decoder_only_displays_the_content_named_by_its_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = include_bytes!("../tests/fixtures/video/sample.mp4");
+        let path = crate::gif::digest_path(dir.path(), bytes);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(decode_gif_snapshot(&path, 1).is_some());
+        let mut other = bytes.to_vec();
+        other.push(0);
+        std::fs::write(&path, other).unwrap();
+        assert!(decode_gif_snapshot(&path, 1).is_none());
+    }
+
+    #[test]
+    fn native_portrait_frame_checks_bytes_before_producing_rgba() {
+        let (w, h) = (64, 512);
+        let raw = vec![90; w * h * 3 / 2];
+        let (y, uv) = raw.split_at(w * h);
+        let (u, v) = uv.split_at(w * h / 4);
+        let source = openh264::formats::YUVSlices::new((y, u, v), (w, h), (w, w / 2, w / 2));
+        let mut encoder = openh264::encoder::Encoder::new().unwrap();
+        let encoded = encoder.encode(&source).unwrap().to_vec();
+        let mut decoder = openh264::decoder::Decoder::new().unwrap();
+        let decoded = decoder.decode(&encoded).unwrap().unwrap();
+        let mut budget = 40 * 320 * 4;
+        let frame = frame_of(&decoded, &mut budget).unwrap();
+        assert_eq!(frame.size, [40, 320]);
+        assert!(frame_of(&decoded, &mut budget).is_none());
+    }
+
+    #[test]
+    fn fallback_movie_rejects_a_disguised_playlist_and_bounds_portrait_outputs() {
+        assert_eq!(preview_frame_limit(320, 4096, 25 * 320 * 4 * 2), Some(2));
+        let dir = tempfile::tempdir().unwrap();
+        let playlist = dir.path().join("playlist.mp4");
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/video/sample.mp4");
+        std::fs::write(
+            &playlist,
+            format!("ffconcat version 1.0\nfile '{}'\n", sample.display()),
+        )
+        .unwrap();
+        assert!(decode_with_ffmpeg(&playlist, 2, &|| false).is_none());
+        if Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .status()
+            .is_ok()
+        {
+            let movie = decode_with_ffmpeg(&sample, 2, &|| false).unwrap();
+            assert_eq!(movie.frames.len(), 2);
+            assert!(
+                movie
+                    .frames
+                    .iter()
+                    .all(|(f, _)| f.size.iter().copied().max().unwrap() <= 320)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_media_reader_reaps_a_helper_holding_the_pipe() {
+        let mut helper = Command::new("sh");
+        helper.args(["-c", "sleep 30 & exit 0"]);
+        let start = Instant::now();
+        let result = read_child(
+            &mut helper,
+            Duration::from_secs(10),
+            &|| start.elapsed() > Duration::from_millis(60),
+            |mut out| out.read_to_end(&mut Vec::new()).ok(),
+        );
+        assert!(result.is_none());
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn media_process_timeout_reaps_a_child_with_silent_stdout() {
+        let mut command = Command::new("sleep");
+        command.arg("20");
+        let start = Instant::now();
+        let result = read_child(
+            &mut command,
+            Duration::from_millis(50),
+            &|| false,
+            |mut output| output.read_to_end(&mut Vec::new()).ok(),
+        );
+        assert!(result.is_none());
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
     #[test]
     fn clipped_animation_does_not_decode_or_schedule_frames() {
         let ctx = egui::Context::default();
@@ -981,9 +1229,9 @@ mod tests {
         assert_eq!(decode(&path, 1).unwrap().frames[0].0.size, [64, 48]);
     }
 
-    /// Tall animated posters stay bounded while playback retains its previous resolution.
+    /// Both a tall poster and every frame of its playback fit the preview box.
     #[test]
-    fn animated_webp_posters_bound_both_sides_without_shrinking_playback() {
+    fn animated_webp_bounds_both_sides_during_playback() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tall.webp");
         let mut encoder = webp_animation::Encoder::new((320, 4096)).unwrap();
@@ -999,7 +1247,7 @@ mod tests {
         assert!((size[0] as f32 / size[1] as f32 - 320.0 / 4096.0).abs() < 0.005);
         let playback = decode(&path, MAX_FRAMES).unwrap();
         assert_eq!(playback.frames.len(), 2);
-        assert_eq!(playback.frames[0].0.size, [320, 4096]);
+        assert_eq!(playback.frames[0].0.size, [25, 320]);
         assert_eq!(poster.frames[0].1, playback.frames[0].1);
     }
 

@@ -62,6 +62,7 @@ impl Worker {
             }
         };
         let commands = self.commands.clone();
+        let session = self.account_session;
         let waker = self.waker.clone();
         tokio::spawn(async move {
             let result = match client.groups().get_invite_link(jid, reset).await {
@@ -70,6 +71,7 @@ impl Worker {
                 Err(error) => Err(failure_of(&error)),
             };
             let _ = commands.send(Command::GroupManaged {
+                session,
                 chat,
                 answer: GroupAnswer::Link { reset, result },
             });
@@ -108,6 +110,7 @@ impl Worker {
         });
         let lids = self.lid_to_pn.clone();
         let commands = self.commands.clone();
+        let session = self.account_session;
         let waker = self.waker.clone();
         tokio::spawn(async move {
             let result = client
@@ -117,6 +120,7 @@ impl Worker {
                 .map(|answers| member_answers(&answers, &lids))
                 .map_err(|error| failure_of(&error));
             let _ = commands.send(Command::GroupManaged {
+                session,
                 chat,
                 answer: GroupAnswer::Added(result),
             });
@@ -158,6 +162,7 @@ impl Worker {
             saving: true,
         });
         let commands = self.commands.clone();
+        let session = self.account_session;
         let waker = self.waker.clone();
         tokio::spawn(async move {
             let groups = client.groups();
@@ -173,6 +178,7 @@ impl Worker {
             }
             .map_err(|error| failure_of(&error));
             let _ = commands.send(Command::GroupManaged {
+                session,
                 chat,
                 answer: GroupAnswer::Permission {
                     permission,
@@ -192,6 +198,9 @@ impl Worker {
         change: MemberChange,
     ) {
         let member = self.canonical_id(&member);
+        self.bump_settings(&chat);
+        let request = self.settings_generation[&chat];
+        self.member_requests.insert(chat.clone(), request);
         let allowed = self.managed_group(&chat).is_some_and(|row| {
             row.can_manage_group()
                 && !self.is_me(&member)
@@ -213,6 +222,7 @@ impl Worker {
                 return self.group_managed(
                     chat,
                     GroupAnswer::Member {
+                        request,
                         member,
                         change,
                         result: Err(failure),
@@ -227,6 +237,7 @@ impl Worker {
         });
         let lids = self.lid_to_pn.clone();
         let commands = self.commands.clone();
+        let session = self.account_session;
         let waker = self.waker.clone();
         tokio::spawn(async move {
             let groups = client.groups();
@@ -239,8 +250,10 @@ impl Worker {
             .map(|answers| member_answers(&answers, &lids))
             .map_err(|error| failure_of(&error));
             let _ = commands.send(Command::GroupManaged {
+                session,
                 chat,
                 answer: GroupAnswer::Member {
+                    request,
                     member,
                     change,
                     result,
@@ -252,6 +265,12 @@ impl Worker {
 
     /// Files what WhatsApp accepted and tells the window.
     pub(super) fn group_managed(&mut self, chat: ChatId, answer: GroupAnswer) {
+        if let GroupAnswer::Member { request, .. } = &answer {
+            if self.member_requests.get(&chat) != Some(request) {
+                return;
+            }
+            self.member_requests.remove(&chat);
+        }
         if !matches!(answer, GroupAnswer::Link { .. }) {
             self.emit(Event::GroupSaving {
                 chat: chat.clone(),
@@ -302,11 +321,19 @@ impl Worker {
                 member,
                 change,
                 result,
+                ..
             } => {
+                let member = self.canonical_id(&member);
                 let answered = result.is_ok();
                 let result = result.and_then(|answers| {
                     // The answer names the one person asked about.
-                    match answers.iter().find_map(|answer| answer.error.as_deref()) {
+                    let [answer] = answers.as_slice() else {
+                        return Err(Failure::Failed);
+                    };
+                    if self.canonical_id(&answer.id) != member {
+                        return Err(Failure::Failed);
+                    }
+                    match answer.error.as_deref() {
                         Some(code) => Err(code
                             .parse()
                             .map(Failure::from_code)
@@ -319,9 +346,7 @@ impl Worker {
                     // A refusal for the person, in an answer that came back.
                     Err(failure) if answered => {
                         log::warn!("a member change was refused ({})", failure.kind());
-                        if failure == Failure::Refused {
-                            self.request_group_info(&chat, true);
-                        }
+                        self.request_group_info(&chat, true);
                     }
                     Err(_) => {}
                 }
@@ -397,6 +422,14 @@ impl Worker {
         let Some(row) = self.managed_group(chat) else {
             return;
         };
+        if !row
+            .participants
+            .iter()
+            .any(|id| self.canonical_id(id) == member)
+        {
+            self.request_group_info(chat, true);
+            return;
+        }
         self.bump_settings(chat);
         let mut settings = row.group_settings.unwrap_or_default();
         match change {
@@ -714,6 +747,7 @@ mod tests {
         let tom = "15550000003@s.whatsapp.net";
         worker
             .handle_command(Command::GroupManaged {
+                session: worker.account_session,
                 chat: GROUP.into(),
                 answer: GroupAnswer::Added(Ok(vec![
                     answer(GRACE, None),
@@ -751,6 +785,7 @@ mod tests {
         ] {
             worker
                 .handle_command(Command::GroupManaged {
+                    session: worker.account_session,
                     chat: GROUP.into(),
                     answer: GroupAnswer::Permission {
                         permission,
@@ -801,6 +836,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn role_completions_require_the_requested_member_operation_and_session() {
+        let (mut worker, _) = group_worker(true);
+        let session = worker.account_session;
+        for (epoch, request, answers) in [
+            (session + 1, 8, vec![answer(ADA, None)]),
+            (session, 7, vec![answer(ADA, None)]),
+            (session, 8, vec![]),
+            (session, 8, vec![answer(ME, None)]),
+            (session, 8, vec![answer(ADA, None), answer(ADA, None)]),
+        ] {
+            worker.member_requests.insert(GROUP.into(), 8);
+            worker
+                .handle_command(Command::GroupManaged {
+                    session: epoch,
+                    chat: GROUP.into(),
+                    answer: GroupAnswer::Member {
+                        request,
+                        member: ADA.into(),
+                        change: MemberChange::Promote,
+                        result: Ok(answers),
+                    },
+                })
+                .await;
+            assert!(!row(&worker).is_group_admin(ADA));
+        }
+    }
+
+    #[tokio::test]
     async fn accepted_member_changes_move_admins_and_members() {
         let (mut worker, events) = group_worker(true);
         for change in [
@@ -808,10 +871,13 @@ mod tests {
             MemberChange::Demote,
             MemberChange::Promote,
         ] {
+            worker.member_requests.insert(GROUP.into(), 1);
             worker
                 .handle_command(Command::GroupManaged {
+                    session: worker.account_session,
                     chat: GROUP.into(),
                     answer: GroupAnswer::Member {
+                        request: 1,
                         member: ADA.into(),
                         change,
                         result: Ok(vec![answer(ADA, None)]),
@@ -820,10 +886,13 @@ mod tests {
                 .await;
         }
         assert!(row(&worker).is_group_admin(ADA));
+        worker.member_requests.insert(GROUP.into(), 1);
         worker
             .handle_command(Command::GroupManaged {
+                session: worker.account_session,
                 chat: GROUP.into(),
                 answer: GroupAnswer::Member {
+                    request: 1,
                     member: ADA.into(),
                     change: MemberChange::Remove,
                     result: Ok(vec![answer(ADA, None)]),
@@ -836,10 +905,13 @@ mod tests {
         events.try_iter().for_each(drop);
 
         // A per-person refusal is a failure, and nothing is filed.
+        worker.member_requests.insert(GROUP.into(), 1);
         worker
             .handle_command(Command::GroupManaged {
+                session: worker.account_session,
                 chat: GROUP.into(),
                 answer: GroupAnswer::Member {
+                    request: 1,
                     member: ME.into(),
                     change: MemberChange::Demote,
                     result: Ok(vec![answer(ME, Some("403"))]),
@@ -860,6 +932,7 @@ mod tests {
         let link = InviteLink::new("https://chat.whatsapp.com/Demo123".into()).unwrap();
         worker
             .handle_command(Command::GroupManaged {
+                session: worker.account_session,
                 chat: GROUP.into(),
                 answer: GroupAnswer::Link {
                     reset: true,

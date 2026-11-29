@@ -38,7 +38,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(call) = app.call.clone() else {
         return;
     };
-    if app.call_surface_hidden {
+    if app.call_surface_hidden || app.call_is_private() {
         return;
     }
     let palette = app.palette;
@@ -102,7 +102,7 @@ pub fn strip(app: &mut App, ui: &mut egui::Ui) {
     let Some(call) = app.call.clone() else {
         return;
     };
-    if !app.call_surface_hidden {
+    if !app.call_surface_hidden && !app.call_is_private() {
         return;
     }
     let palette = app.palette;
@@ -805,8 +805,13 @@ fn ringing(
             palette,
         )
         .clicked()
+            && let Some(account) = app.call_account.clone()
         {
-            app.actions.push(Action::AnswerCall);
+            app.actions.push(Action::AnswerCall {
+                account,
+                generation: call.generation,
+                video: call.video,
+            });
         }
     });
 }

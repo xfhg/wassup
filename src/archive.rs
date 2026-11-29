@@ -4,8 +4,10 @@
 //! needed long after history sync.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, params};
+use zeroize::Zeroizing;
 
 use crate::model::{
     Chat, ChatKind, Contact, Content, Delivery, GroupSettings, LastMessage, MediaItem, Message,
@@ -60,13 +62,40 @@ pub struct PhoneSticker {
 /// Downloaded chat sticker with its last-seen time and source message.
 #[derive(Clone, Debug)]
 pub struct ArchivedSticker {
+    pub chat: String,
+    pub message: String,
     pub last_used: i64,
     pub path: std::path::PathBuf,
     pub raw: Option<Vec<u8>>,
 }
 
 pub struct Archive {
+    sticker_link: std::cell::RefCell<String>,
     connection: Connection,
+    reader: Option<ArchiveReader>,
+}
+
+/// Keeps a background reader bound to the account and key unlocked at startup.
+#[derive(Clone)]
+pub(crate) struct ArchiveReader {
+    path: PathBuf,
+    key: Arc<Zeroizing<[u8; 32]>>,
+}
+
+impl ArchiveReader {
+    pub(crate) fn open(&self) -> anyhow::Result<Archive> {
+        let connection = encryption::read_only(&self.path, &self.key)?;
+        let sticker_link = connection.query_row(
+            "SELECT namespace FROM sticker_link WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(Archive {
+            connection,
+            sticker_link: std::cell::RefCell::new(sticker_link),
+            reader: Some(self.clone()),
+        })
+    }
 }
 
 pub type Result<T> = std::result::Result<T, rusqlite::Error>;
@@ -201,6 +230,11 @@ const MIGRATIONS: &[(&str, &str, &str)] = &[
         "TEXT NOT NULL DEFAULT ''",
     ),
     ("messages", "history_order", "INTEGER"),
+    (
+        "messages",
+        "raw_author_verified",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
     ("messages", "thumbnail", "BLOB"),
     ("messages", "mentions", "TEXT NOT NULL DEFAULT '[]'"),
     ("chats", "participants", "TEXT NOT NULL DEFAULT '[]'"),
@@ -473,6 +507,33 @@ const UNARCHIVE_CHATS_AT: &str = "unarchive_chats_at";
 const LINK_PREVIEWS_DISABLED: &str = "link_previews_disabled";
 const LINK_PREVIEWS_DISABLED_AT: &str = "link_previews_disabled_at";
 
+/// Each table holds data for one linked principal. This list also keeps the
+/// ownerless-startup check and unlink cleanup in agreement.
+const ACCOUNT_DATA_TABLES: &[&str] = &[
+    "message_pins",
+    "poll_history",
+    "poll_votes",
+    "polls",
+    "group_receipts",
+    "messages",
+    "stars",
+    "motion_clips",
+    "chats",
+    "chat_removals",
+    "message_removals",
+    "pending_message_removals",
+    "contacts",
+    "lids",
+    "drafts",
+    "local_chat_labels",
+    "local_labels",
+    "removed_recent_stickers",
+    "stickers",
+    "favorite_stickers",
+    "favorites",
+    "favorite_changes",
+];
+
 impl Archive {
     /// Holds a consistent view for read-only projections spanning many queries.
     pub(crate) fn read_snapshot(&self) -> rusqlite::Result<rusqlite::Transaction<'_>> {
@@ -487,7 +548,19 @@ impl Archive {
     }
 
     fn open_with_key(path: &Path, key: &[u8; 32]) -> anyhow::Result<Self> {
-        Ok(Self::prepare(encryption::open(path, key)?)?)
+        let mut archive = Self::prepare(encryption::open(path, key)?)?;
+        archive.reader = Some(ArchiveReader {
+            path: path.canonicalize()?,
+            key: Arc::new(Zeroizing::new(*key)),
+        });
+        Ok(archive)
+    }
+
+    /// A separate read-only connection uses the account's already-unlocked key.
+    pub(crate) fn reader(&self) -> anyhow::Result<ArchiveReader> {
+        self.reader
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("The archive is unavailable"))
     }
 
     pub fn in_memory() -> Result<Self> {
@@ -518,7 +591,12 @@ impl Archive {
         connection.execute_batch(broadcast_lists::INDEX)?;
         favorites::adopt_local_marks(&connection)?;
         Self::prune_receipts(&connection)?;
-        Ok(Self { connection })
+        let sticker_link = std::cell::RefCell::new(stickers::link(&connection)?);
+        Ok(Self {
+            sticker_link,
+            connection,
+            reader: None,
+        })
     }
 
     /// Creates a chat or replaces a phone-number title with a better name.
@@ -1564,6 +1642,39 @@ impl Archive {
         rows.collect()
     }
 
+    /// A message id is unique within an author in a group. Preserve the author
+    /// of the first accepted row across live delivery and history replays.
+    pub(crate) fn author_matches(
+        &self,
+        chat: &str,
+        id: &str,
+        sender: &str,
+        from_me: bool,
+    ) -> Result<bool> {
+        let stored: Option<(String, bool)> = self
+            .connection
+            .query_row(
+                "SELECT sender, from_me FROM messages WHERE chat = ?1 AND id = ?2",
+                params![chat, id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((author, own)) = stored else {
+            return Ok(true);
+        };
+        Ok(own == from_me && (own || self.reactor(&author)? == self.reactor(sender)?))
+    }
+
+    /// Old group rows did not bind the raw protobuf to its sender. Only an
+    /// authenticated copy of that author's bytes can enable outbound quoting.
+    pub(crate) fn quotable_raw(&self, chat: &str, id: &str) -> Result<Option<Vec<u8>>> {
+        self.connection.query_row(
+            "SELECT raw FROM messages WHERE chat=?1 AND id=?2 AND
+                (chat NOT LIKE '%@g.us' OR (raw_author_verified AND (from_me OR (sender <> chat AND sender <> ''))))",
+            params![chat,id], |row| row.get(0),
+        ).optional().map(Option::flatten)
+    }
+
     /// Upserts a message, preserves the furthest delivery state, and updates
     /// chat activity. `raw` contains attachment metadata.
     ///
@@ -1575,9 +1686,14 @@ impl Archive {
         if self.message_removed(&message.chat, &message.id)? {
             return Ok(());
         }
+        if message.chat.ends_with("@g.us")
+            && !self.author_matches(&message.chat, &message.id, &message.sender, message.from_me)?
+        {
+            return Ok(());
+        }
         self.connection.execute(
-            "INSERT INTO messages (chat, id, sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, raw, thumbnail, mentions, forwarded, delivered_at, read_at, history_order)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?19)
+            "INSERT INTO messages (chat, id, sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, raw, thumbnail, mentions, forwarded, delivered_at, read_at, history_order, raw_author_verified)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?19, ?12 IS NOT NULL)
              ON CONFLICT(chat, id) DO UPDATE SET
                 history_order = COALESCE(excluded.history_order, messages.history_order),
                 sender_name = COALESCE(excluded.sender_name, sender_name),
@@ -1594,6 +1710,7 @@ impl Archive {
                 END,
                 edited = excluded.edited,
                 raw = COALESCE(excluded.raw, raw),
+                raw_author_verified = MAX(messages.raw_author_verified, excluded.raw_author_verified),
                 thumbnail = COALESCE(excluded.thumbnail, thumbnail),
                 mentions = excluded.mentions,
                 forwarded = excluded.forwarded,
@@ -1862,18 +1979,20 @@ impl Archive {
     /// cannot hint at who is behind the lock.
     pub fn recent_stickers(&self, limit: usize, from_me: bool) -> Result<Vec<ArchivedSticker>> {
         let mut statement = self.connection.prepare(
-            "SELECT json_extract(content, '$.media.path') AS path, MAX(timestamp), raw
+            "SELECT json_extract(content, '$.media.path') AS path, MAX(timestamp), raw, chat, id
              FROM messages
              WHERE json_extract(content, '$.kind') = 'sticker' AND path IS NOT NULL
                AND from_me = ?2
-               AND (from_me OR NOT EXISTS (
-                   SELECT 1 FROM chats WHERE chats.id = messages.chat AND chats.locked))
+               AND (from_me OR EXISTS (
+                   SELECT 1 FROM chats WHERE chats.id = messages.chat AND NOT chats.locked))
              GROUP BY path
              ORDER BY 2 DESC
              LIMIT ?1",
         )?;
         let rows = statement.query_map(params![limit as i64, from_me], |row| {
             Ok(ArchivedSticker {
+                chat: row.get(3)?,
+                message: row.get(4)?,
                 last_used: row.get(1)?,
                 path: std::path::PathBuf::from(row.get::<_, String>(0)?),
                 raw: row.get(2)?,
@@ -2925,14 +3044,50 @@ impl Archive {
         result.and(restore_sync).and(restore_fullfsync)
     }
 
+    pub(crate) fn has_account_data(&self) -> Result<bool> {
+        for table in ACCOUNT_DATA_TABLES {
+            let populated: bool = self.connection.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
+                [],
+                |row| row.get(0),
+            )?;
+            if populated {
+                return Ok(true);
+            }
+        }
+        // Startup can write these migration/replay markers before a first
+        // pairing. Every other metadata value requires an established owner.
+        self.connection.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE NOT (
+            (key IN ('lottie_stickers','view_once_media','media_albums','video_notes',
+                'motion_photo_children','group_status_mentions','hd_copies',
+                'verified_media_cache_paths_v1') AND value='1')
+            OR (key IN ('interactive_text','derived') AND value IN ('1','2','3','4'))
+            OR (key IN ('favorite_stickers_recovered_v1','unarchive_setting_recovered_v1',
+                'contact_first_names_recovered_v1','stars_recovered_v1','chat_privacy_ready_v1') AND value='complete')
+            OR (key='chat_preferences_refresh_v1' AND value='requested')
+            OR (key='wassup_backroom_v1' AND value='[]')
+        ))", [], |row| row.get(0))
+    }
+
+    pub(crate) fn sticker_namespace(&self) -> String {
+        self.sticker_link.borrow().clone()
+    }
+
     /// Clears all archived data during unlinking.
     pub fn clear(&self) -> Result<()> {
         // A later cleanup failure must not let the next linked account append
         // to the previous account's permanent namespace.
         self.reset_capture_identity_durable()?;
-        self.connection.execute_batch(
-            "DELETE FROM poll_history; DELETE FROM poll_votes; DELETE FROM polls; DELETE FROM group_receipts; DELETE FROM messages; DELETE FROM stars; DELETE FROM motion_clips; DELETE FROM chats; DELETE FROM chat_removals; DELETE FROM message_removals; DELETE FROM pending_message_removals; DELETE FROM contacts; DELETE FROM meta; DELETE FROM lids; DELETE FROM drafts; DELETE FROM local_chat_labels; DELETE FROM local_labels; DELETE FROM removed_recent_stickers; DELETE FROM favorite_stickers; DELETE FROM favorites; DELETE FROM favorite_changes;",
-        )
+        self.with_durable_write(|| {
+            let tx = self.connection.unchecked_transaction()?;
+            for table in ACCOUNT_DATA_TABLES {
+                tx.execute(&format!("DELETE FROM {table}"), [])?;
+            }
+            tx.execute_batch("DELETE FROM meta; DELETE FROM sticker_link;")?;
+            tx.commit()
+        })?;
+        self.sticker_link.replace(stickers::link(&self.connection)?);
+        Ok(())
     }
 }
 
@@ -4418,6 +4573,35 @@ pub(crate) mod tests {
     /// downloaded image, a poll with its history and a vote, and a group
     /// receipt. The builder checks each table, so a missing row cannot let a
     /// broken purge pass.
+    #[test]
+    fn colliding_group_ids_keep_their_authenticated_author_and_raw_bytes() {
+        let db = Archive::in_memory().unwrap();
+        let group = "123@g.us";
+        let mut row = message(group, "same-id", 1, false);
+        row.sender = "77@lid".into();
+        db.ensure_chat(group, "Group").unwrap();
+        db.insert_message(&row, Some(b"first")).unwrap();
+        row.sender = "99@s.whatsapp.net".into();
+        row.content = Content::text("other member");
+        db.insert_message(&row, Some(b"other")).unwrap();
+        assert_eq!(db.quotable_raw(group, &row.id).unwrap().unwrap(), b"first");
+        assert_ne!(
+            db.message(group, &row.id).unwrap().unwrap().content,
+            row.content
+        );
+        db.connection
+            .execute("UPDATE messages SET raw_author_verified=0", [])
+            .unwrap();
+        assert!(db.quotable_raw(group, &row.id).unwrap().is_none());
+        db.put_lid("77", "88").unwrap();
+        row.sender = "88@s.whatsapp.net".into();
+        db.insert_message(&row, Some(b"own replay")).unwrap();
+        assert_eq!(
+            db.quotable_raw(group, &row.id).unwrap().unwrap(),
+            b"own replay"
+        );
+    }
+
     #[test]
     fn only_the_sender_of_a_photo_gives_it_a_motion_clip() {
         let archive = Archive::in_memory().expect("archive");

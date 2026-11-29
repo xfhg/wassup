@@ -15,14 +15,48 @@ pub const BARS: usize = 64;
 /// Target bitrate for speech, similar to the phone.
 const BITRATE: i32 = 32_000;
 
-/// Mono samples at `RATE` from an OGG/Opus file.
+/// Mono samples at `RATE` from an OGG/Opus file, subject to the playback limit.
 pub fn decode(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    decode_limited(bytes, crate::audio::PLAYBACK_SAMPLES, &|| false)
+}
+
+pub(crate) const TOO_LONG: &str = "This clip exceeds the 15-minute in-app playback limit";
+
+pub(crate) fn reserve_samples(
+    out: &mut Vec<f32>,
+    added: usize,
+    limit: usize,
+) -> Result<(), String> {
+    if added > limit.saturating_sub(out.len()) {
+        return Err(TOO_LONG.into());
+    }
+    if out.capacity() - out.len() < added {
+        let capacity = limit.min(
+            out.capacity()
+                .saturating_mul(2)
+                .max(4096)
+                .max(out.len() + added),
+        );
+        out.try_reserve_exact(capacity - out.len())
+            .map_err(|_| "Could not allocate audio samples")?;
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_limited(
+    bytes: &[u8],
+    limit: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<f32>, String> {
     let bytes = without_stray_first_pages(bytes);
     let mut reader = ogg::PacketReader::new(Cursor::new(&bytes[..]));
     let mut stream: Option<Stream> = None;
     let mut out = Vec::new();
     let mut scratch = vec![0f32; LONGEST_PACKET];
     loop {
+        if cancelled() {
+            return Err("Playback stopped".into());
+        }
         let packet = match reader.read_packet() {
             Ok(Some(packet)) => packet,
             Ok(None) => break,
@@ -42,20 +76,15 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<f32>, String> {
             .decode_float(&packet.data, &mut scratch, false)
             .map_err(|error| format!("bad Opus packet: {error}"))?;
         let decoded = &scratch[..frames * current.channels];
-        let mono: Vec<f32> = if current.channels == 2 {
-            decoded
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|[left, right]| (left + right) * 0.5)
-                .collect()
-        } else {
-            decoded.to_vec()
-        };
-        // Remove the encoder lookahead from the decoded output.
-        let skip = current.skip.min(mono.len());
+        let skip = current.skip.min(frames);
         current.skip -= skip;
-        out.extend_from_slice(&mono[skip..]);
+        reserve_samples(&mut out, frames - skip, limit)?;
+        out.extend(
+            decoded
+                .chunks_exact(current.channels)
+                .skip(skip)
+                .map(|samples| samples.iter().sum::<f32>() / current.channels as f32),
+        );
     }
     if stream.is_none() {
         return Err("not an OGG stream".to_owned());

@@ -2391,6 +2391,41 @@ pub struct StickerDraft {
     pub emojis: String,
 }
 
+/// The archived message behind a clicked sticker or pack.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StickerMessage {
+    pub account: AccountId,
+    pub chat: ChatId,
+    pub message: String,
+}
+
+/// One request to view a shared pack in an account's chat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StickerPackRequest {
+    pub account: AccountId,
+    pub chat: ChatId,
+    pub message: String,
+    pub request: u64,
+}
+
+/// The exact incoming message that authorized a Received tile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceivedSticker {
+    pub generation: u64,
+    pub account: AccountId,
+    pub session: u64,
+    pub chat: ChatId,
+    pub message: String,
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReceivedStickerUse {
+    Send,
+    Favorite,
+    Pack { pack: PathBuf, member: bool },
+}
+
 /// Sticker pack stored as a folder of WebP files, imported or made here.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StickerPack {
@@ -2447,7 +2482,7 @@ pub struct Gif {
     /// URL and file extension of the animated thumbnail, downloaded when the
     /// tile first shows.
     pub animated_source: Option<(String, String)>,
-    pub mp4: String,
+
     pub width: u32,
     pub height: u32,
 }
@@ -2553,6 +2588,7 @@ pub enum Dialog {
     },
     /// Previews a group invite link before joining.
     JoinGroup,
+    JoinCallLink(String),
     /// Confirms setting aside an archive whose key is gone.
     ConfirmStartOver,
     /// The stickers of a pack shared in a chat, with a button to add it.
@@ -2779,7 +2815,12 @@ pub enum Action {
     /// Opens the new-call list over the Calls list, or closes it.
     ShowNewCall(bool),
     /// Answers the ringing incoming call.
-    AnswerCall,
+    AnswerCall {
+        account: AccountId,
+        generation: u64,
+        video: bool,
+    },
+    ConfirmJoinCall(String),
     /// Declines the ringing incoming call.
     DeclineCall,
     /// Ends the current call.
@@ -2999,6 +3040,8 @@ pub enum Action {
     CloseImagePreview,
     /// Shows a downloaded sticker large, with a favorite toggle.
     PreviewSticker(PathBuf),
+    PreviewChatSticker(StickerMessage, PathBuf),
+    SaveChatSticker(StickerMessage, PathBuf),
     CloseStickerPreview,
     OpenFile(PathBuf),
     /// Opens Wassup's log, or shows it in its folder when no application
@@ -3131,6 +3174,7 @@ pub enum Action {
     },
     CloseMentions,
     SendSticker(PathBuf),
+    UseReceivedSticker(ReceivedSticker, ReceivedStickerUse),
     /// Saves a sticker for the picker.
     SaveSticker(PathBuf),
     /// Removes a saved sticker.
@@ -3148,9 +3192,9 @@ pub enum Action {
     /// Shows one list in the sticker tab.
     SelectStickerShelf(StickerShelf),
     /// Opens a sticker pack shared in the open chat.
-    ViewStickerPack(String),
+    ViewStickerPack(StickerMessage),
     /// Adds the sticker pack being viewed to the packs here.
-    AddStickerPack,
+    AddStickerPack(StickerPackRequest),
     /// Sends a pack to the open chat as a WhatsApp sticker pack.
     ShareStickerPack(PathBuf),
     /// Chooses a picture for the sticker maker.
@@ -3322,7 +3366,10 @@ pub enum Action {
     CreateChatLockCode(String),
     MessageYourself,
     CloseLockedFolder,
-    SetChatLockCode(Option<String>),
+    SetChatLockCode {
+        current: String,
+        replacement: Option<String>,
+    },
     ScrollToBottom,
     /// Scrolls the open chat by about a page, or to the top of its history.
     ScrollPage(Scroll),

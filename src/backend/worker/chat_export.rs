@@ -1,12 +1,14 @@
 //! Account-owned export lifetime; file work uses its own read-only archive connection.
 use super::*;
 use crate::archive::chat_export::Counts;
+use crate::backend::StagedExport;
 use anyhow::Context;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Default)]
 pub(super) struct State {
     pub allowed: bool,
+    pub generation: u64,
     job: Option<Job>,
 }
 
@@ -58,7 +60,17 @@ impl Worker {
     /// Marks only the named chat's active export for cancellation without blocking the worker.
     pub(super) fn cancel_chat_export_for(&self, chat: &str) {
         if let Some(job) = &self.chat_export.job
-            && job.chat == chat
+            && self.canonical_str(&job.chat) == self.canonical_str(chat)
+        {
+            job.cancelled.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn recheck_chat_export(&self) {
+        if let Some(job) = &self.chat_export.job
+            && self
+                .export_chat_aliases(std::slice::from_ref(&job.chat))
+                .is_err()
         {
             job.cancelled.store(true, Ordering::Release);
         }
@@ -73,14 +85,9 @@ impl Worker {
     ) {
         self.stop_chat_export().await;
         let chat = self.canonical_str(&chat);
-        if !self.chat_export.allowed
-            || !self.privacy_ready
-            || !self
-                .archive
-                .chat(&chat)
-                .ok()
-                .flatten()
-                .is_some_and(|chat| !chat.locked)
+        if self
+            .export_chat_aliases(std::slice::from_ref(&chat))
+            .is_err()
         {
             self.emit(Event::ChatExportFinished {
                 request,
@@ -161,7 +168,7 @@ impl Worker {
             });
             return;
         }
-        let archive = self.dirs.archive_db();
+        let archive_reader = self.archive.reader();
         let roots = [self.dirs.state.clone(), self.dirs.cache.clone()];
         let commands = self.commands.clone();
         let chat = job.chat.clone();
@@ -183,18 +190,25 @@ impl Worker {
                     }
                 }
                 crate::archive::chat_export::check_cancelled(&cancelled)?;
-                let reader = Archive::export_reader(&archive)?;
+                let reader = archive_reader?.open()?;
                 crate::archive::chat_export::check_cancelled(&cancelled)?;
-                reader.export_chat(&chat, &target, include_media, &cancelled, |counts| {
-                    let _ = commands.send(Command::ChatExportProgress { request, counts });
-                })
+                let target = parent.join(target.file_name().context("Missing export filename")?);
+                let staged = StagedExport::new(target)?;
+                let counts = reader.export_chat(
+                    &chat,
+                    &staged.payload(),
+                    include_media,
+                    &cancelled,
+                    |counts| {
+                        let _ = commands.send(Command::ChatExportProgress { request, counts });
+                    },
+                )?;
+                Ok((staged, counts))
             })();
             let result = if cancelled.load(Ordering::Acquire) {
                 Ok(None)
             } else {
-                result
-                    .map(|counts| Some((target, counts)))
-                    .map_err(|error| error.to_string())
+                result.map(Some).map_err(|error| error.to_string())
             };
             let _ = commands.send(Command::ChatExportFinished { request, result });
         }));
@@ -216,15 +230,24 @@ impl Worker {
     pub(super) fn chat_export_finished(
         &mut self,
         request: u64,
-        result: Result<Option<(PathBuf, Counts)>, String>,
+        result: Result<Option<(StagedExport, Counts)>, String>,
     ) {
-        if self
-            .chat_export
-            .job
-            .as_ref()
-            .is_some_and(|job| job.request == request)
-        {
-            self.chat_export.job = None;
+        if let Some(job) = self.chat_export.job.take_if(|job| job.request == request) {
+            let result = result.and_then(|staged| {
+                let Some((staged, counts)) = staged else {
+                    return Ok(None);
+                };
+                let allowed = self
+                    .export_chat_aliases(std::slice::from_ref(&job.chat))
+                    .is_ok();
+                if !allowed || job.cancelled.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                staged
+                    .publish(true, &self.export_allowed, self.chat_export.generation)
+                    .map(|path| path.map(|path| (path, counts)))
+                    .map_err(|_| "Could not publish the export".into())
+            });
             self.emit(Event::ChatExportFinished { request, result });
         }
     }
@@ -234,6 +257,73 @@ impl Worker {
 mod tests {
     use super::super::receipt_tests;
     use super::*;
+
+    #[tokio::test]
+    async fn lock_between_export_staging_and_publication_suppresses_file() {
+        let (mut worker, events, _, _) = receipt_tests::worker();
+        let chat = "123@s.whatsapp.net";
+        worker.archive.ensure_chat(chat, "Synthetic").unwrap();
+        worker.chat_export.allowed = true;
+        for (locked, window_unlocked, relocked) in [
+            (true, true, false),
+            (false, false, false),
+            (false, true, true),
+            (false, true, false),
+        ] {
+            worker.archive.set_locked(chat, locked).unwrap();
+            {
+                let mut permit = worker.export_allowed.lock().unwrap();
+                permit.set(true);
+                worker.chat_export.generation = permit.generation;
+                if relocked {
+                    permit.set(false);
+                }
+                permit.set(window_unlocked);
+            }
+            let folder = tempfile::tempdir().unwrap();
+            let destination = folder.path().join("selected.txt");
+            let staged = crate::backend::StagedExport::new(destination.clone()).unwrap();
+            std::fs::write(staged.payload(), "fixture").unwrap();
+            worker.chat_export.job = Some(Job {
+                request: 1,
+                chat: chat.into(),
+                cancelled: Arc::new(AtomicBool::new(false)),
+                task: None,
+            });
+            worker.chat_export_finished(1, Ok(Some((staged, Counts::default()))));
+            assert_eq!(
+                destination.exists(),
+                !locked && window_unlocked && !relocked
+            );
+            assert!(matches!(
+                events.try_recv(),
+                Ok(Event::ChatExportFinished { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn learning_a_locked_alias_revokes_staged_ordinary_export() {
+        let (mut worker, _, _, _) = receipt_tests::worker();
+        let chat = "789@s.whatsapp.net";
+        worker.archive.ensure_chat(chat, "Synthetic").unwrap();
+        worker.archive.ensure_chat("456@lid", "Alias").unwrap();
+        worker.archive.set_locked("456@lid", true).unwrap();
+        worker.chat_export.allowed = true;
+        let folder = tempfile::tempdir().unwrap();
+        let destination = folder.path().join("selected.txt");
+        let staged = StagedExport::new(destination.clone()).unwrap();
+        std::fs::write(staged.payload(), "private").unwrap();
+        worker.chat_export.job = Some(Job {
+            request: 2,
+            chat: chat.into(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            task: None,
+        });
+        worker.learn_lid("456", "789");
+        worker.chat_export_finished(2, Ok(Some((staged, Counts::default()))));
+        assert!(!destination.exists());
+    }
 
     /// A cancelled picker result clears busy state without opening the archive or destination.
     #[test]

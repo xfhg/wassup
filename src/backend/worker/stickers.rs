@@ -317,7 +317,106 @@ fn archived_hash(sticker: &crate::archive::ArchivedSticker) -> String {
         .unwrap_or_else(|| sticker.path.display().to_string())
 }
 
+#[derive(Default)]
+pub(super) struct ReceivedAccess {
+    pub generation: u64,
+    pub sends: Vec<tokio::task::AbortHandle>,
+}
+impl Drop for ReceivedAccess {
+    fn drop(&mut self) {
+        for send in &self.sends {
+            send.abort();
+        }
+    }
+}
+
+pub(super) struct PackView {
+    scope: crate::model::StickerPackRequest,
+    raw: Vec<u8>,
+    folder: Option<crate::backend::ForwardGrant>,
+    ready: Option<(tempfile::TempDir, crate::model::StickerPack)>,
+}
+
+fn verified_pack(path: &Path, digest: &[u8]) -> Result<Vec<u8>, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(ATTACHMENT_DOWNLOAD_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > ATTACHMENT_DOWNLOAD_LIMIT || Sha256::digest(&bytes).as_slice() != digest
+    {
+        return Err("Sticker pack does not match the message".into());
+    }
+    Ok(bytes)
+}
+
 impl Worker {
+    pub(super) fn linked_favorites_dir(&self) -> PathBuf {
+        self.dirs
+            .saved_sticker_dir()
+            .join("linked")
+            .join(self.archive.sticker_namespace())
+    }
+
+    pub(super) fn track_sticker_task(&mut self, task: tokio::task::JoinHandle<()>) {
+        self.sticker_tasks.retain(|prior| !prior.is_finished());
+        self.sticker_tasks.push(task);
+    }
+
+    pub(super) fn retire_sticker_source(&mut self, chat: &str) {
+        self.received_access.remove(chat);
+        if self
+            .pack_view
+            .as_ref()
+            .is_some_and(|view| view.scope.chat == chat)
+        {
+            self.pack_view = None;
+        }
+    }
+
+    pub(super) fn picker_path_permitted(
+        &self,
+        source: Option<&crate::model::ReceivedSticker>,
+        path: &Path,
+    ) -> bool {
+        match source {
+            Some(source) => self.received_permitted(source, path),
+            None => {
+                self.recent_hashes.contains_key(path)
+                    || self.saved_stickers().iter().any(|saved| saved == path)
+                    || self
+                        .sticker_packs()
+                        .iter()
+                        .any(|pack| pack.stickers.iter().any(|sticker| sticker == path))
+            }
+        }
+    }
+
+    pub(super) fn received_permitted(
+        &self,
+        source: &crate::model::ReceivedSticker,
+        path: &Path,
+    ) -> bool {
+        self.privacy_ready && self.dirs.id == source.account && self.account_session == source.session
+            && self.received_access.get(&source.chat).is_some_and(|access| access.generation == source.generation)
+            && source.path == path && self.sticker_source_visible(&source.chat)
+            && self.archive.message(&source.chat, &source.message).ok().flatten()
+                .is_some_and(|message| !message.from_me && matches!(message.content, Content::Sticker { media, .. } if media.path.as_deref() == Some(path)))
+    }
+
+    pub(super) fn sticker_source_visible(&self, chat: &str) -> bool {
+        self.privacy_ready
+            && self.canonical_str(chat) == chat
+            && self
+                .archive
+                .chat(chat)
+                .ok()
+                .flatten()
+                .is_some_and(|row| !row.locked)
+    }
+
     /// Sends the picker its lists: saved stickers, packs, Recent, which holds
     /// the phone's recent stickers and the ones we sent, newest first, minus
     /// those removed from Recent since their last use, and Received, the
@@ -364,7 +463,7 @@ impl Worker {
                 .filter_map(|path| Some(path.file_stem()?.to_string_lossy().into_owned())),
         );
         // Lock state is unreliable until the authenticated replay completes.
-        let received: Vec<PathBuf> = if !self.privacy_ready {
+        let mut received: Vec<crate::model::ReceivedSticker> = if !self.privacy_ready {
             Vec::new()
         } else {
             // ponytail: a fixed 4x headroom for duplicates and exclusions; page
@@ -373,7 +472,15 @@ impl Worker {
                 Ok(rows) => rows
                     .into_iter()
                     .filter(|sticker| seen.insert(archived_hash(sticker)))
-                    .map(|sticker| sticker.path)
+                    .filter(|sticker| self.canonical_str(&sticker.chat) == sticker.chat)
+                    .map(|sticker| crate::model::ReceivedSticker {
+                        account: self.dirs.id.clone(),
+                        session: self.account_session,
+                        generation: 0,
+                        chat: sticker.chat,
+                        message: sticker.message,
+                        path: sticker.path,
+                    })
                     .take(RECEIVED_SHELF)
                     .collect(),
                 Err(error) => {
@@ -382,10 +489,23 @@ impl Worker {
                 }
             }
         };
+        for source in &mut received {
+            let access = self
+                .received_access
+                .entry(source.chat.clone())
+                .or_insert_with(|| {
+                    self.sticker_generation = self.sticker_generation.wrapping_add(1);
+                    ReceivedAccess {
+                        generation: self.sticker_generation,
+                        sends: Vec::new(),
+                    }
+                });
+            source.generation = access.generation;
+        }
         let listed: Vec<PathBuf> = favorites
             .iter()
             .chain(&recent)
-            .chain(&received)
+            .chain(received.iter().map(|source| &source.path))
             .chain(packs.iter().flat_map(|pack| &pack.stickers))
             .cloned()
             .collect();
@@ -461,7 +581,7 @@ impl Worker {
 
     /// Makes a sticker a favorite here and on the phone.
     pub(super) fn favorite_sticker(&mut self, path: &Path) {
-        let hash = match super::super::sticker_store::save(&self.dirs.saved_sticker_dir(), path) {
+        let hash = match super::super::sticker_store::save(&self.linked_favorites_dir(), path) {
             Ok(hash) => hash,
             Err(error) => {
                 self.emit(Event::Error(format!("Could not add to favorites: {error}")));
@@ -474,7 +594,7 @@ impl Worker {
     /// Removes a favorite here and on the phone.
     pub(super) fn unfavorite_sticker(&mut self, path: &Path) {
         // Restrict deletion to files in the favorites directory.
-        if !path.starts_with(self.dirs.saved_sticker_dir()) {
+        if !path.starts_with(self.linked_favorites_dir()) {
             return;
         }
         let hash = std::fs::read(path)
@@ -502,8 +622,7 @@ impl Worker {
     }
 
     /// Sends every favorite change the phone has not seen, one at a time.
-    /// Favorites saved before sync existed, or while offline, count too, so
-    /// they reach the phone once after linking.
+    /// Only explicit mutations in this link's archive may reach the phone.
     pub(super) fn push_favorites(&mut self) {
         let Some(client) = self.client.clone() else {
             return;
@@ -512,28 +631,7 @@ impl Worker {
             self.favorites_again = true;
             return;
         }
-        let dir = self.dirs.saved_sticker_dir();
-        // Saved files the sync table has never seen are favorites to send.
-        for path in super::super::sticker_store::saved(&dir) {
-            let Some(hash) = path
-                .file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned())
-            else {
-                continue;
-            };
-            if filehash_of_hash(&hash).is_some()
-                && matches!(self.archive.favorite_sticker(&hash), Ok(None))
-            {
-                let when = std::fs::metadata(&path)
-                    .and_then(|metadata| metadata.modified())
-                    .ok()
-                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map_or_else(now_millis, |age| age.as_millis() as i64);
-                let _ = self
-                    .archive
-                    .set_favorite_sticker(&hash, true, when, None, false);
-            }
-        }
+        let dir = self.linked_favorites_dir();
         let waiting = match self.archive.unpushed_favorite_stickers() {
             Ok(waiting) => waiting,
             Err(error) => {
@@ -564,18 +662,20 @@ impl Worker {
             .collect();
         self.favorites_pushing = true;
         let commands = self.commands.clone();
-        tokio::spawn(async move {
+        let session = self.account_session;
+        self.favorite_upload = Some(tokio::spawn(async move {
             for push in pushes {
                 let (hash, updated_at) = (push.hash.clone(), push.updated_at);
                 let result = push_favorite(&client, push).await;
                 let _ = commands.send(Command::FavoritePushed {
+                    session,
                     hash,
                     updated_at,
                     result,
                 });
             }
-            let _ = commands.send(Command::FavoritesPushed);
-        });
+            let _ = commands.send(Command::FavoritesPushed { session });
+        }));
     }
 
     /// CDN references for a sticker we have seen in a chat or on the phone's
@@ -673,7 +773,7 @@ impl Worker {
             if favorite { "added" } else { "removed" }
         );
         if !favorite {
-            let path = self.dirs.saved_sticker_dir().join(format!("{hash}.webp"));
+            let path = self.linked_favorites_dir().join(format!("{hash}.webp"));
             if std::fs::remove_file(&path).is_ok() {
                 self.emit_stickers();
             }
@@ -681,7 +781,7 @@ impl Worker {
         }
         // Through the queue: a snapshot of the phone's favorites replays
         // every one of them here at once.
-        let saved = self.dirs.saved_sticker_dir().join(format!("{hash}.webp"));
+        let saved = self.linked_favorites_dir().join(format!("{hash}.webp"));
         if !saved.exists() && !self.copy_local_favorite(&hash) {
             self.sticker_pace.push(hash);
             self.pump_favorite_stickers();
@@ -691,7 +791,7 @@ impl Worker {
     /// Brings a favorite's file into the favorites folder: from a copy of the
     /// same sticker already on this computer, otherwise from the CDN.
     fn fetch_favorite(&mut self, hash: String) {
-        let dir = self.dirs.saved_sticker_dir();
+        let dir = self.linked_favorites_dir();
         let path = dir.join(format!("{hash}.webp"));
         if path.exists() || self.favorite_fetches.contains(&hash) || self.copy_local_favorite(&hash)
         {
@@ -728,7 +828,8 @@ impl Worker {
         };
         self.favorite_fetches.insert(hash.clone());
         let commands = self.commands.clone();
-        tokio::spawn(async move {
+        let session = self.account_session;
+        let task = tokio::spawn(async move {
             let mut result = Err("no download references".to_owned());
             for download in &candidates {
                 result =
@@ -738,8 +839,13 @@ impl Worker {
                     break;
                 }
             }
-            let _ = commands.send(Command::FavoriteFetched { hash, result });
+            let _ = commands.send(Command::FavoriteFetched {
+                session,
+                hash,
+                result,
+            });
         });
+        self.track_sticker_task(task);
     }
 
     /// Saves a favorite from a copy of the same sticker already on this
@@ -748,7 +854,7 @@ impl Worker {
         let Some(source) = self.local_sticker_copy(hash) else {
             return false;
         };
-        match super::super::sticker_store::save(&self.dirs.saved_sticker_dir(), &source) {
+        match super::super::sticker_store::save(&self.linked_favorites_dir(), &source) {
             Ok(_) => {
                 log::info!("favorite sticker copied from a local copy");
                 self.emit_stickers();
@@ -800,7 +906,7 @@ impl Worker {
     /// Fetches favorites the phone named whose files never arrived, such as
     /// one whose download failed or that came while offline.
     pub(super) fn fetch_missing_favorites(&mut self) {
-        let dir = self.dirs.saved_sticker_dir();
+        let dir = self.linked_favorites_dir();
         let missing: Vec<String> = match self.archive.favorite_stickers_from_phone() {
             Ok(hashes) => hashes
                 .into_iter()
@@ -913,6 +1019,7 @@ impl Worker {
         self.favorites_recovering = true;
         log::info!("reading favorite stickers and chat settings from the phone");
         let commands = self.commands.clone();
+        let session = self.account_session;
         tokio::spawn(async move {
             use whatsapp_rust::WAPatchName;
             let complete = match client
@@ -930,7 +1037,7 @@ impl Worker {
                     false
                 }
             };
-            let _ = commands.send(Command::FavoritesRecovered { complete });
+            let _ = commands.send(Command::FavoritesRecovered { session, complete });
         });
     }
 
@@ -952,15 +1059,26 @@ impl Worker {
         }
     }
 
-    /// Downloads a pack shared in a chat into the cache and shows it. A pack
-    /// opened before shows again without downloading.
-    pub(super) fn view_sticker_pack(&mut self, chat: &str, message: &str) {
-        let pack = self
-            .archive
-            .raw(chat, message)
-            .ok()
-            .flatten()
-            .and_then(|raw| wa::Message::decode_from_slice(&raw).ok())
+    /// Binds the cache, download and Add action to the same archived message.
+    pub(super) fn view_sticker_pack(
+        &mut self,
+        scope: crate::model::StickerPackRequest,
+        folder: Option<crate::backend::ForwardGrant>,
+    ) {
+        self.pack_view = None;
+        if scope.account != self.dirs.id
+            || !self.forward_source_allowed(&scope.chat, folder.as_ref())
+        {
+            self.emit(Event::StickerPackPreview(
+                scope,
+                Err("This sticker pack is unavailable".into()),
+            ));
+            return;
+        }
+        let raw = self.archive.raw(&scope.chat, &scope.message).ok().flatten();
+        let pack = raw
+            .as_deref()
+            .and_then(|raw| wa::Message::decode_from_slice(raw).ok())
             .and_then(|message| {
                 message
                     .get_base_message()
@@ -968,97 +1086,157 @@ impl Worker {
                     .as_option()
                     .cloned()
             });
-        let Some(pack) = pack else {
-            self.emit(Event::StickerPackPreview(Err(
-                "This sticker pack is no longer available".to_owned(),
-            )));
+        let (Some(raw), Some(pack)) = (raw, pack) else {
+            self.emit(Event::StickerPackPreview(
+                scope,
+                Err("This sticker pack is unavailable".into()),
+            ));
             return;
         };
-        let name = pack.name.clone().unwrap_or_default();
-        let publisher = pack.publisher.clone().unwrap_or_default();
-        let id = pack
-            .sticker_pack_id
-            .clone()
-            .filter(|id| !id.is_empty())
-            .unwrap_or_else(|| message.to_owned());
-        let dir = self
-            .dirs
-            .sticker_cache_dir()
-            .join("shared")
-            .join(sanitize(&id));
-        let cached = dir
-            .parent()
-            .map(super::super::sticker_store::packs)
-            .unwrap_or_default()
-            .into_iter()
-            .find(|listed| listed.dir == dir);
-        if let Some(mut cached) = cached {
-            cached.name = name;
-            self.emit(Event::StickerPackPreview(Ok((cached, publisher))));
-            return;
-        }
-        let Some(client) = self.client.clone() else {
-            self.emit(Event::StickerPackPreview(Err(
-                "Connect to WhatsApp to open this sticker pack".to_owned(),
-            )));
+        let Some(digest) = pack.file_sha256.clone().filter(|digest| digest.len() == 32) else {
+            self.emit(Event::StickerPackPreview(
+                scope,
+                Err("This sticker pack has no valid digest".into()),
+            ));
             return;
         };
         if attachment_is_too_large(pack.file_length) {
-            self.emit(Event::StickerPackPreview(Err(
-                ATTACHMENT_LIMIT_ERROR.to_owned()
-            )));
+            self.emit(Event::StickerPackPreview(
+                scope,
+                Err(ATTACHMENT_LIMIT_ERROR.into()),
+            ));
             return;
         }
+        self.pack_view = Some(PackView {
+            scope: scope.clone(),
+            raw,
+            folder,
+            ready: None,
+        });
+        let cache = self
+            .dirs
+            .sticker_cache_dir()
+            .join(self.archive.sticker_namespace())
+            .join("pack-archives");
+        let hash: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        let client = self.client.clone();
         let commands = self.commands.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let result = async {
-                let zip = client
-                    .download(&pack, Default::default())
+                let cached = cache.join(format!("{hash}.zip"));
+                let dir = cache.clone();
+                let file = cached.clone();
+                let expected = digest.clone();
+                let existing = tokio::task::spawn_blocking(move || verified_pack(&file, &expected))
                     .await
-                    .map_err(|error| format!("Could not download the sticker pack: {error}"))?;
-                let stickers: Vec<(String, Vec<String>)> = pack
-                    .stickers
-                    .iter()
-                    .filter_map(|sticker| {
-                        Some((sticker.file_name.clone()?, sticker.emojis.clone()))
-                    })
-                    .collect();
-                let tray = pack.tray_icon_file_name.clone();
-                let target = dir.clone();
-                let label = name.clone();
-                let stickers = tokio::task::spawn_blocking(move || {
-                    super::super::sticker_import::extract_whatsapp_pack(
-                        &zip,
-                        &stickers,
-                        tray.as_deref(),
-                        &label,
-                        &target,
-                    )
+                    .map_err(|e| e.to_string())?;
+                let zip = match existing {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        let client =
+                            client.ok_or("Connect to WhatsApp to open this sticker pack")?;
+                        let path = download_attachment(
+                            &client,
+                            &pack,
+                            &cache,
+                            &cached,
+                            ATTACHMENT_DOWNLOAD_LIMIT,
+                        )
+                        .await?;
+                        tokio::task::spawn_blocking(move || verified_pack(&path, &digest))
+                            .await
+                            .map_err(|e| e.to_string())??
+                    }
+                };
+                tokio::task::spawn_blocking(move || {
+                    let temporary = tempfile::tempdir_in(dir).map_err(|e| e.to_string())?;
+                    let view = temporary.path().join("pack");
+                    let name = pack.name.unwrap_or_default();
+                    let publisher = pack.publisher.unwrap_or_default();
+                    let files: Vec<_> = pack
+                        .stickers
+                        .iter()
+                        .filter_map(|sticker| {
+                            Some((sticker.file_name.clone()?, sticker.emojis.clone()))
+                        })
+                        .collect();
+                    let stickers = super::super::sticker_import::extract_whatsapp_pack(
+                        zip,
+                        &files,
+                        pack.tray_icon_file_name.as_deref(),
+                        &name,
+                        &view,
+                    )?;
+                    Ok((
+                        temporary,
+                        crate::model::StickerPack {
+                            name,
+                            dir: view,
+                            stickers,
+                            local: false,
+                        },
+                        publisher,
+                    ))
                 })
                 .await
-                .map_err(|error| error.to_string())??;
-                Ok((
-                    crate::model::StickerPack {
-                        name,
-                        dir,
-                        stickers,
-                        local: false,
-                    },
-                    publisher,
-                ))
+                .map_err(|e| e.to_string())?
             }
             .await;
-            let _ = commands.send(Command::StickerPackViewed { result });
+            let _ = commands.send(Command::StickerPackViewed { scope, result });
         });
+        self.track_sticker_task(task);
     }
 
-    /// Copies a viewed pack into the packs here, under its own name.
-    pub(super) fn add_sticker_pack(&mut self, dir: &Path, name: &str) {
-        let root = self.dirs.sticker_cache_dir();
-        if !dir.starts_with(&root) {
+    fn current_pack_view(&self, scope: &crate::model::StickerPackRequest) -> bool {
+        self.pack_view.as_ref().is_some_and(|view| {
+            &view.scope == scope
+                && self.forward_source_allowed(&scope.chat, view.folder.as_ref())
+                && self
+                    .archive
+                    .raw(&scope.chat, &scope.message)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    == Some(&view.raw)
+        })
+    }
+
+    pub(super) fn close_sticker_pack(&mut self, scope: &crate::model::StickerPackRequest) {
+        if self
+            .pack_view
+            .as_ref()
+            .is_some_and(|view| &view.scope == scope)
+        {
+            self.pack_view = None;
+        }
+    }
+
+    pub(super) fn sticker_pack_viewed(
+        &mut self,
+        scope: crate::model::StickerPackRequest,
+        result: Result<(tempfile::TempDir, crate::model::StickerPack, String), String>,
+    ) {
+        if !self.current_pack_view(&scope) {
+            self.close_sticker_pack(&scope);
             return;
         }
-        match super::super::sticker_import::copy_pack(dir, &self.packs_dir(), name) {
+        let preview = result.map(|(dir, pack, publisher)| {
+            if let Some(view) = &mut self.pack_view {
+                view.ready = Some((dir, pack.clone()));
+            }
+            (pack, publisher)
+        });
+        self.emit(Event::StickerPackPreview(scope, preview));
+    }
+
+    pub(super) fn add_sticker_pack(&mut self, scope: &crate::model::StickerPackRequest) {
+        if !self.current_pack_view(scope) {
+            return;
+        }
+        let Some((_guard, pack)) = self.pack_view.take().and_then(|view| view.ready) else {
+            return;
+        };
+        match super::super::sticker_import::copy_pack(&pack.dir, &self.packs_dir(), &pack.name) {
             Ok(name) => {
                 self.emit_stickers();
                 self.emit(Event::Info(format!("Added sticker pack \"{name}\"")));
@@ -1237,6 +1415,270 @@ mod tests {
         (worker, root, events, commands)
     }
 
+    fn received_fixture(
+        worker: &mut Worker,
+        root: &Path,
+        events: &std::sync::mpsc::Receiver<Event>,
+    ) -> crate::model::ReceivedSticker {
+        let chat = "107@s.whatsapp.net";
+        worker.archive.ensure_chat(chat, "Sender").unwrap();
+        receive_sticker(worker, root, chat, "received", 1, &sticker_bytes("private"));
+        worker.emit_stickers();
+        events
+            .try_iter()
+            .find_map(|event| match event {
+                Event::Stickers { mut received, .. } => received.pop(),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn f012_an_old_recent_download_cannot_fill_a_relinked_slots_row() {
+        let (mut worker, root, _, _) = sticker_worker();
+        let hash = "phone-fixture";
+        let former = root.path().join("former.webp");
+        let current = root.path().join("current.webp");
+        std::fs::write(&former, b"former").unwrap();
+        std::fs::write(&current, b"current").unwrap();
+        worker
+            .archive
+            .upsert_phone_sticker(hash, b"metadata", 1, 0.0)
+            .unwrap();
+        worker.archive.set_sticker_path(hash, &former).unwrap();
+        let first = worker.account_session;
+        worker.on_logged_out().await;
+        assert!(worker.archive.phone_stickers().unwrap().is_empty());
+        worker
+            .archive
+            .upsert_phone_sticker(hash, b"metadata", 2, 0.0)
+            .unwrap();
+        worker
+            .handle_command(Command::StickerFetched {
+                session: first,
+                hash: hash.into(),
+                result: Ok(former),
+            })
+            .await;
+        assert!(worker.archive.phone_stickers().unwrap()[0].path.is_none());
+        worker
+            .handle_command(Command::StickerFetched {
+                session: worker.account_session,
+                hash: hash.into(),
+                result: Ok(current.clone()),
+            })
+            .await;
+        assert_eq!(
+            worker.archive.phone_stickers().unwrap()[0].path,
+            Some(current)
+        );
+    }
+
+    #[tokio::test]
+    async fn f032_relink_retires_saved_favorites_and_pending_mutations_but_keeps_user_packs() {
+        let (mut worker, root, _, _) = sticker_worker();
+        let path = root.path().join("first.webp");
+        std::fs::write(&path, sticker_bytes("first")).unwrap();
+        worker.favorite_sticker(&path);
+        let first = worker.account_session;
+        let old_dir = worker.linked_favorites_dir();
+        let pack = crate::backend::sticker_store::create_local_pack(&worker.packs_dir(), "Keep", 1)
+            .unwrap();
+        crate::backend::sticker_store::set_member(&pack, &path, true).unwrap();
+        assert_eq!(worker.saved_stickers().len(), 1);
+        assert_eq!(
+            worker.archive.unpushed_favorite_stickers().unwrap().len(),
+            1
+        );
+        worker.on_logged_out().await;
+        assert_ne!(old_dir, worker.linked_favorites_dir());
+        crate::backend::sticker_store::save(&worker.dirs.saved_sticker_dir(), &path).unwrap();
+        worker
+            .handle_command(Command::FavoritesRecovered {
+                session: first,
+                complete: true,
+            })
+            .await;
+        assert!(!worker.favorites_recovered);
+        assert!(worker.saved_stickers().is_empty());
+        assert!(
+            worker
+                .archive
+                .unpushed_favorite_stickers()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(worker.sticker_packs()[0].stickers.len(), 1);
+        worker.favorite_sticker(&path);
+        assert_eq!(
+            worker.archive.unpushed_favorite_stickers().unwrap().len(),
+            1
+        );
+        assert_eq!(worker.saved_stickers().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn f034_received_sends_require_the_current_source_and_account() {
+        let (mut worker, root, events, _) = sticker_worker();
+        let source = received_fixture(&mut worker, root.path(), &events);
+        let destination = "108@s.whatsapp.net";
+        worker
+            .archive
+            .ensure_chat(destination, "Recipient")
+            .unwrap();
+        let send = |source: crate::model::ReceivedSticker| Command::SendSticker {
+            chat: destination.into(),
+            path: source.path.clone(),
+            source: Some(source),
+            quoting: None,
+        };
+        worker.handle_command(send(source.clone())).await;
+        assert!(events.try_iter().any(|event| matches!(
+            event,
+            Event::SendRefused {
+                reason: Refusal::Offline,
+                ..
+            }
+        )));
+        worker.archive.set_locked(&source.chat, true).unwrap();
+        worker.handle_command(send(source.clone())).await;
+        assert!(events.try_recv().is_err());
+        worker.archive.set_locked(&source.chat, false).unwrap();
+        let mut switched = source;
+        switched.account.0.push('x');
+        worker.handle_command(send(switched)).await;
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn f039_stale_favorite_cannot_copy_or_enqueue_a_phone_upload() {
+        let (mut worker, root, events, _) = sticker_worker();
+        let source = received_fixture(&mut worker, root.path(), &events);
+        let favorite = || Command::SaveSticker {
+            path: source.path.clone(),
+            source: Some(source.clone()),
+        };
+        worker.archive.set_locked(&source.chat, true).unwrap();
+        worker.handle_command(favorite()).await;
+        assert!(worker.saved_stickers().is_empty());
+        assert!(
+            worker
+                .archive
+                .unpushed_favorite_stickers()
+                .unwrap()
+                .is_empty()
+        );
+        worker.archive.set_locked(&source.chat, false).unwrap();
+        worker.handle_command(favorite()).await;
+        assert_eq!(worker.saved_stickers().len(), 1);
+        assert_eq!(
+            worker.archive.unpushed_favorite_stickers().unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn f040_stale_received_membership_cannot_copy_into_a_user_pack() {
+        let (mut worker, root, events, _) = sticker_worker();
+        let source = received_fixture(&mut worker, root.path(), &events);
+        let pack =
+            crate::backend::sticker_store::create_local_pack(&worker.packs_dir(), "Local", 1)
+                .unwrap();
+        let add = || Command::SetStickerPack {
+            source: Some(source.clone()),
+            pack: pack.clone(),
+            sticker: source.path.clone(),
+            member: true,
+        };
+        worker.archive.set_locked(&source.chat, true).unwrap();
+        worker.handle_command(add()).await;
+        assert!(worker.sticker_packs()[0].stickers.is_empty());
+        worker.archive.set_locked(&source.chat, false).unwrap();
+        worker.handle_command(add()).await;
+        assert_eq!(worker.sticker_packs()[0].stickers.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn f042_stale_pack_completion_cannot_replace_a_newer_verified_cache_hit() {
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        let (mut worker, root, events, mut commands) = sticker_worker();
+        let mut webp = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(2, 2)
+            .write_to(&mut webp, image::ImageFormat::WebP)
+            .unwrap();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options: zip::write::FileOptions<'_, '_, ()> = Default::default();
+        zip.start_file("test.webp", options).unwrap();
+        zip.write_all(webp.get_ref()).unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        let digest = Sha256::digest(&bytes);
+        let cache = worker
+            .dirs
+            .sticker_cache_dir()
+            .join(worker.archive.sticker_namespace())
+            .join("pack-archives");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(
+            cache.join(format!(
+                "{}.zip",
+                super::super::super::sticker_store::content_hash(&bytes)
+            )),
+            &bytes,
+        )
+        .unwrap();
+        let mut requests = Vec::new();
+        for (i, name) in ["First", "Second"].into_iter().enumerate() {
+            let chat = format!("10{i}@s.whatsapp.net");
+            worker.archive.ensure_chat(&chat, name).unwrap();
+            let mut pack = wa::message::StickerPackMessage::default();
+            pack.name = Some(name.into());
+            pack.sticker_pack_id = Some("same-peer-defined-id".into());
+            pack.file_sha256 = Some(digest.to_vec());
+            let mut raw = wa::Message::default();
+            raw.sticker_pack_message = MessageField::some(pack);
+            worker
+                .archive
+                .insert_message(
+                    &crate::archive::tests::message(&chat, "id", 1, false),
+                    Some(&raw.encode_to_vec()),
+                )
+                .unwrap();
+            let request = crate::model::StickerPackRequest {
+                account: worker.dirs.id.clone(),
+                chat,
+                message: "id".into(),
+                request: i as u64,
+            };
+            worker.view_sticker_pack(request.clone(), None);
+            let completed = commands.recv().await.unwrap();
+            requests.push((request, completed));
+        }
+        let (second, second_done) = requests.pop().unwrap();
+        let (first, first_done) = requests.pop().unwrap();
+        worker.handle_command(second_done).await;
+        assert!(events.try_iter().any(|event| matches!(event, Event::StickerPackPreview(ref scope, Ok((ref pack, _))) if scope == &second && pack.name == "Second")));
+        worker.archive.set_locked(&first.chat, true).unwrap();
+        worker.handle_command(first_done).await;
+        worker.add_sticker_pack(&first);
+        assert!(events.try_recv().is_err());
+        assert!(worker.sticker_packs().is_empty());
+        worker.add_sticker_pack(&second);
+        assert_eq!(worker.sticker_packs()[0].name, "Second");
+        let wrong = root.path().join("wrong.zip");
+        std::fs::write(&wrong, b"peer used same id").unwrap();
+        assert!(verified_pack(&wrong, &digest).is_err());
+        worker.view_sticker_pack(second.clone(), None);
+        let late = commands.recv().await.unwrap();
+        worker.close_sticker_pack(&second);
+        worker.handle_command(late).await;
+        assert!(
+            !events
+                .try_iter()
+                .any(|event| matches!(event, Event::StickerPackPreview(..)))
+        );
+    }
+
     fn favorites_listed(events: &std::sync::mpsc::Receiver<Event>) -> Option<Vec<PathBuf>> {
         events
             .try_iter()
@@ -1259,6 +1701,7 @@ mod tests {
         };
         worker
             .handle_command(Command::StickerFetched {
+                session: worker.account_session,
                 hash: "first".into(),
                 result: Err("offline".into()),
             })
@@ -1270,6 +1713,7 @@ mod tests {
         );
         worker
             .handle_command(Command::StickerFetched {
+                session: worker.account_session,
                 hash: "second".into(),
                 result: Err("offline".into()),
             })
@@ -1707,7 +2151,9 @@ mod tests {
         events
             .try_iter()
             .filter_map(|event| match event {
-                Event::Stickers { received, .. } => Some(received),
+                Event::Stickers { received, .. } => {
+                    Some(received.into_iter().map(|source| source.path).collect())
+                }
                 _ => None,
             })
             .last()
@@ -1723,8 +2169,7 @@ mod tests {
         receive_sticker(&worker, root.path(), chat, "duck-1", 10, &duck);
         let star = sticker_bytes("already a favorite");
         let starred = receive_sticker(&worker, root.path(), chat, "star", 30, &star);
-        crate::backend::sticker_store::save(&worker.dirs.saved_sticker_dir(), &starred)
-            .expect("saves");
+        worker.favorite_sticker(&starred);
 
         worker.emit_stickers();
 
@@ -1778,7 +2223,7 @@ mod tests {
 
         worker.favorite_sticker_update(&phone_favorite(&bytes, true, now_millis()));
 
-        let saved = worker.dirs.saved_sticker_dir().join(format!("{hash}.webp"));
+        let saved = worker.linked_favorites_dir().join(format!("{hash}.webp"));
         assert_eq!(
             std::fs::read(&saved).ok(),
             Some(bytes),
@@ -1824,7 +2269,7 @@ mod tests {
         std::fs::create_dir_all(&pack).expect("pack");
         std::fs::write(pack.join(format!("{hash}.webp")), &bytes).expect("writes");
         worker.fetch_missing_favorites();
-        let saved = worker.dirs.saved_sticker_dir().join(format!("{hash}.webp"));
+        let saved = worker.linked_favorites_dir().join(format!("{hash}.webp"));
         assert_eq!(std::fs::read(saved).ok(), Some(bytes));
     }
 
@@ -1868,7 +2313,7 @@ mod tests {
             std::fs::write(&file, &bytes).expect("writes");
             worker.favorite_sticker(&file);
             let hash = crate::backend::sticker_store::content_hash(&bytes);
-            let saved = worker.dirs.saved_sticker_dir().join(format!("{hash}.webp"));
+            let saved = worker.linked_favorites_dir().join(format!("{hash}.webp"));
             assert!(saved.exists());
             let here = worker
                 .archive
@@ -1907,7 +2352,7 @@ mod tests {
         worker.favorite_sticker(&file);
         let hash = crate::backend::sticker_store::content_hash(&bytes);
         worker.favorite_sticker_update(&phone_favorite(&bytes, false, now_millis() - 60_000));
-        let saved = worker.dirs.saved_sticker_dir().join(format!("{hash}.webp"));
+        let saved = worker.linked_favorites_dir().join(format!("{hash}.webp"));
         assert!(saved.exists());
         let known = worker
             .archive

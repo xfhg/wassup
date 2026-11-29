@@ -436,7 +436,6 @@ mod tests {
         let mut player = Player::new(crate::backend::Waker::default());
         player.loaded = Some(Loaded {
             message: "clip".to_owned(),
-            buffer: Arc::clone(&samples),
             samples,
             factor: 2.0,
             base: Duration::from_secs(1),

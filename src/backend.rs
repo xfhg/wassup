@@ -26,6 +26,163 @@ mod worker;
 pub(crate) use worker::retained_original_is_visible;
 pub use worker::{PINNED_CHATS, PLUS_PINNED_CHATS, host_owned_presence};
 
+/// A click inside the authenticated folder authorizes only this source and folder session.
+#[derive(Clone, Debug)]
+pub struct ForwardGrant {
+    pub chat: ChatId,
+    pub open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ForwardGrant {
+    pub fn permits(&self, chat: &str) -> bool {
+        self.chat == chat && self.open.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// A lock revokes even a staged export whose completion arrives after unlocking.
+#[derive(Default)]
+pub(super) struct ExportPermission {
+    allowed: bool,
+    generation: u64,
+}
+
+impl ExportPermission {
+    fn set(&mut self, allowed: bool) {
+        if self.allowed && !allowed {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        self.allowed = allowed;
+    }
+}
+
+/// Private working directory on the destination filesystem. Dropping a stale completion
+/// removes its plaintext. Only the account worker publishes the completed payload.
+#[derive(Debug)]
+pub struct StagedExport {
+    directory: tempfile::TempDir,
+    target: PathBuf,
+}
+
+impl StagedExport {
+    fn new(target: PathBuf) -> std::io::Result<Self> {
+        let parent = target
+            .parent()
+            .ok_or_else(|| std::io::Error::other("Missing export parent"))?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".Wassup-export-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let directory = builder.tempdir_in(parent)?;
+        Ok(Self { directory, target })
+    }
+
+    fn payload(&self) -> PathBuf {
+        self.directory.path().join("payload")
+    }
+
+    fn publish(
+        self,
+        replace: bool,
+        allowed: &std::sync::Mutex<ExportPermission>,
+        generation: u64,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        let permit = allowed
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Export permission unavailable"))?;
+        if !permit.allowed || permit.generation != generation {
+            return Ok(None);
+        }
+        if replace {
+            std::fs::rename(self.payload(), &self.target)?;
+        } else {
+            crate::capture::publish_exclusive(&self.payload(), &self.target)?;
+        }
+        drop(permit);
+        #[cfg(unix)]
+        std::fs::File::open(
+            self.directory
+                .path()
+                .parent()
+                .expect("sibling staging directory"),
+        )?
+        .sync_all()?;
+        Ok(Some(self.target))
+    }
+}
+
+/// Owns the private directory containing exactly the bytes displayed in the composer.
+#[derive(Debug)]
+pub struct ClipboardFile {
+    _directory: tempfile::TempDir,
+    pub(crate) path: PathBuf,
+}
+
+impl ClipboardFile {
+    pub(crate) fn snapshot(
+        source: &std::path::Path,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> std::io::Result<Self> {
+        use std::fs::OpenOptions;
+        use std::io::{Read, Write};
+        let name = source
+            .file_name()
+            .ok_or_else(|| std::io::Error::other("Missing filename"))?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        if !source.symlink_metadata()?.is_file() {
+            return Err(std::io::Error::other("Only regular files can be pasted"));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let file = options.open(source)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::other("Only regular files can be pasted"));
+        }
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("Wassup-paste-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let directory = builder.tempdir()?;
+        let path = directory.path().join(name);
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let mut input = file.take(metadata.len());
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(std::io::Error::other("Paste cancelled"));
+            }
+            let count = input.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            output.write_all(&buffer[..count])?;
+        }
+        Ok(Self {
+            _directory: directory,
+            path,
+        })
+    }
+}
+
 /// Result of a deletion request, without protocol errors crossing the bridge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MessageRemovalOutcome {
@@ -82,7 +239,7 @@ mod tests {
     fn backend_waits_for_window_acknowledgement_before_touching_storage() {
         let directory = tempfile::tempdir().unwrap();
         let dirs = crate::paths::AppDirs::under(directory.path());
-        let mut backend = super::Backend::spawn(dirs.as_account(), super::Waker::default());
+        let mut backend = super::Backend::spawn(dirs.as_account(), super::Waker::default(), false);
         assert!(!dirs.session_db().exists());
         assert!(!dirs.archive_db().exists());
         // Closing before a first frame must cancel startup without connecting
@@ -230,6 +387,7 @@ pub enum Command {
     /// [`forward_limit`](crate::model::forward_limit) allows for these messages.
     Forward {
         from_chat: ChatId,
+        folder: Option<ForwardGrant>,
         messages: Vec<String>,
         to_chats: Vec<ChatId>,
     },
@@ -237,6 +395,7 @@ pub enum Command {
     /// answered with [`Event::ForwardLimit`].
     ForwardLimit {
         from_chat: ChatId,
+        folder: Option<ForwardGrant>,
         messages: Vec<String>,
     },
     /// Updates our typing state in a chat.
@@ -257,7 +416,7 @@ pub enum Command {
     },
     CaptureExportFinished {
         request: u64,
-        result: Result<Option<PathBuf>, String>,
+        result: Result<Option<StagedExport>, String>,
     },
     ExportChat {
         request: u64,
@@ -276,7 +435,7 @@ pub enum Command {
     },
     ChatExportFinished {
         request: u64,
-        result: Result<Option<(PathBuf, crate::archive::chat_export::Counts)>, String>,
+        result: Result<Option<(StagedExport, crate::archive::chat_export::Counts)>, String>,
     },
     /// Stores the open chat's unsent text, so it survives a restart.
     SaveDraft {
@@ -497,6 +656,7 @@ pub enum Command {
     SendFiles {
         chat: ChatId,
         paths: Vec<PathBuf>,
+        snapshots: Vec<ClipboardFile>,
         /// Sends every file as a document with its original bytes, instead
         /// of turning pictures, videos and audio into media messages.
         documents: bool,
@@ -567,7 +727,11 @@ pub enum Command {
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     },
     /// Answers the ringing incoming call with the real `<accept>`.
-    AnswerCall,
+    AnswerCall {
+        account: crate::model::AccountId,
+        generation: u64,
+        video: bool,
+    },
     /// Declines the ringing incoming call with the real `<reject>`.
     DeclineCall,
     /// Ends the current call.
@@ -595,24 +759,36 @@ pub enum Command {
     },
     /// Sends a WebP sticker.
     SendSticker {
+        source: Option<crate::model::ReceivedSticker>,
         chat: ChatId,
         path: PathBuf,
         quoting: Option<crate::model::ReplyTarget>,
     },
+    /// Saves the exact sticker selected in an authorized conversation.
+    SaveChatSticker {
+        origin: crate::model::StickerMessage,
+        path: PathBuf,
+        folder: Option<ForwardGrant>,
+    },
     /// Saves a sticker file.
     SaveSticker {
+        source: Option<crate::model::ReceivedSticker>,
         path: PathBuf,
     },
     /// Internal: the phone received one favorite change, or refused it.
     FavoritePushed {
+        session: u64,
         hash: String,
         updated_at: i64,
         result: Result<Vec<u8>, String>,
     },
     /// Internal: every queued favorite change was sent.
-    FavoritesPushed,
+    FavoritesPushed {
+        session: u64,
+    },
     /// Internal: the one-time replay of the phone's favorites finished.
     FavoritesRecovered {
+        session: u64,
         complete: bool,
     },
     /// Internal: the one-time replay of the phone's contacts, for the first
@@ -627,6 +803,7 @@ pub enum Command {
     },
     /// Internal: a favorite from the phone finished downloading.
     FavoriteFetched {
+        session: u64,
         hash: String,
         result: Result<PathBuf, String>,
     },
@@ -752,6 +929,7 @@ pub enum Command {
     },
     /// Internal: WhatsApp answered one of the group management commands.
     GroupManaged {
+        session: u64,
         chat: ChatId,
         answer: GroupAnswer,
     },
@@ -810,18 +988,18 @@ pub enum Command {
     },
     /// Downloads a sticker pack shared in a chat so it can be viewed.
     ViewStickerPack {
-        chat: ChatId,
-        message: String,
+        scope: crate::model::StickerPackRequest,
+        folder: Option<ForwardGrant>,
     },
-    /// Internal: a shared sticker pack finished downloading.
+    /// Closes only this view, even if a newer request is already active.
+    CloseStickerPack(crate::model::StickerPackRequest),
+    /// A privately extracted pack stays alive only while its request is active.
     StickerPackViewed {
-        result: Result<(StickerPack, String), String>,
+        scope: crate::model::StickerPackRequest,
+        result: Result<(tempfile::TempDir, StickerPack, String), String>,
     },
-    /// Copies a viewed pack into the packs here.
-    AddStickerPack {
-        dir: PathBuf,
-        name: String,
-    },
+    /// Saves the verified pack currently displayed by this request.
+    AddStickerPack(crate::model::StickerPackRequest),
     /// Sends a pack as a WhatsApp sticker pack message.
     SendStickerPack {
         chat: ChatId,
@@ -846,6 +1024,7 @@ pub enum Command {
     },
     /// Internal: a made sticker, and where it goes.
     StickerMade {
+        session: u64,
         result: Result<PathBuf, String>,
         chat: Option<ChatId>,
         quoting: Option<crate::model::ReplyTarget>,
@@ -894,6 +1073,7 @@ pub enum Command {
     /// Files a sticker into a local pack by its content, or takes it out.
     /// The sticker's own file stays where it is.
     SetStickerPack {
+        source: Option<crate::model::ReceivedSticker>,
         pack: PathBuf,
         sticker: PathBuf,
         member: bool,
@@ -1059,6 +1239,7 @@ pub enum Command {
     },
     /// Internal recent-sticker download result.
     StickerFetched {
+        session: u64,
         hash: String,
         result: Result<PathBuf, String>,
     },
@@ -1522,14 +1703,17 @@ pub enum Event {
     },
     /// A shared sticker pack, ready to view, with its publisher; or why it
     /// could not be opened.
-    StickerPackPreview(Result<(StickerPack, String), String>),
+    StickerPackPreview(
+        crate::model::StickerPackRequest,
+        Result<(StickerPack, String), String>,
+    ),
     /// Favorite stickers, packs, recent stickers, and stickers others sent,
     /// for the picker, with the emojis each sticker is tagged with.
     Stickers {
         favorites: Vec<PathBuf>,
         packs: Vec<StickerPack>,
         recent: Vec<PathBuf>,
-        received: Vec<PathBuf>,
+        received: Vec<crate::model::ReceivedSticker>,
         emojis: std::collections::HashMap<PathBuf, Vec<String>>,
     },
     Media {
@@ -1677,13 +1861,10 @@ pub enum Event {
     CallDevices(Box<crate::calls::DeviceList>),
     /// The account's call entries, newest first, for the Calls page.
     CallLog(Vec<Message>),
-    /// One video frame for the call screen: our own preview, the peer's picture, or both.
+    /// Newest unpublished pictures for a single call.
     CallVideo {
-        local: Option<Arc<egui::ColorImage>>,
-        remote: Option<Arc<egui::ColorImage>>,
-        /// Whose picture `remote` is on a group call, by chat id; `None` for the peer of a
-        /// one-to-one call.
-        from: Option<String>,
+        generation: u64,
+        pictures: Arc<std::sync::Mutex<CallPictures>>,
     },
     /// Informational toast message.
     Info(String),
@@ -1759,10 +1940,19 @@ pub enum GroupAnswer {
         result: Result<(), crate::group_admin::Failure>,
     },
     Member {
+        request: u64,
         member: ChatId,
         change: crate::group_admin::MemberChange,
         result: Result<Vec<MemberAnswer>, crate::group_admin::Failure>,
     },
+}
+
+/// At most one unpublished picture per stream crosses from the worker to the UI.
+#[derive(Debug, Default)]
+pub struct CallPictures {
+    pub local: Option<Arc<egui::ColorImage>>,
+    pub remote: Option<Arc<egui::ColorImage>>,
+    pub members: std::collections::HashMap<String, Arc<egui::ColorImage>>,
 }
 
 /// What WhatsApp said about one person in a member change.
@@ -1865,6 +2055,7 @@ pub use fastframe_shell::Waker;
 
 /// UI handle to the backend runtime.
 pub struct Backend {
+    export_allowed: Arc<std::sync::Mutex<ExportPermission>>,
     startup: Option<tokio::sync::oneshot::Sender<()>>,
     commands: mpsc::UnboundedSender<Command>,
     events: std::sync::mpsc::Receiver<Event>,
@@ -1879,7 +2070,7 @@ pub struct Backend {
 }
 
 impl Backend {
-    pub fn spawn(dirs: AccountDirs, waker: Waker) -> Self {
+    pub fn spawn(dirs: AccountDirs, waker: Waker, recovering: bool) -> Self {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = std::sync::mpsc::channel();
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1888,6 +2079,8 @@ impl Backend {
             .enable_all()
             .build()
             .expect("unable to start the async runtime");
+        let export_allowed = Arc::new(std::sync::Mutex::new(ExportPermission::default()));
+        let worker_export_allowed = export_allowed.clone();
         let worker_commands = command_tx.clone();
         let (startup, started) = tokio::sync::oneshot::channel();
         let thread = std::thread::Builder::new()
@@ -1895,7 +2088,16 @@ impl Backend {
             .spawn(move || {
                 runtime.block_on(async move {
                     if started.await.is_ok() {
-                        worker::run(dirs, event_tx, worker_commands, command_rx, waker).await;
+                        worker::run(
+                            dirs,
+                            event_tx,
+                            worker_commands,
+                            command_rx,
+                            waker,
+                            recovering,
+                            worker_export_allowed,
+                        )
+                        .await;
                     }
                 });
                 runtime.shutdown_timeout(Duration::from_secs(3));
@@ -1903,6 +2105,7 @@ impl Backend {
             .expect("unable to start the backend thread");
 
         Self {
+            export_allowed,
             startup: Some(startup),
             commands: command_tx,
             events: event_rx,
@@ -1923,6 +2126,7 @@ impl Backend {
         let (event_tx, event_rx) = std::sync::mpsc::channel();
         (
             Self {
+                export_allowed: Default::default(),
                 startup: None,
                 commands: command_tx,
                 events: event_rx,
@@ -1980,6 +2184,12 @@ impl Backend {
 
     /// Queue runtime work, or handle local preview work in an offline demo.
     pub fn send(&self, command: Command) {
+        if let Command::SetChatExportAllowed(allowed) = &command {
+            self.export_allowed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set(*allowed);
+        }
         if self.offline && !matches!(command, Command::Shutdown) {
             #[cfg(any(test, feature = "demo"))]
             if let Command::PreparePicturePreview {
@@ -2059,6 +2269,10 @@ impl Backend {
     }
 
     pub fn shutdown(&mut self) {
+        self.export_allowed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set(false);
         self.startup.take();
         self.send(Command::Shutdown);
         if let Some(thread) = self.thread.take() {

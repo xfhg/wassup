@@ -109,9 +109,9 @@ protocol. These notes are for coding agents and new contributors.
   Views draw the active account through `App`'s `Deref` to `Account`.
   A navigation rail (`src/ui/rail.rs`) runs down the left of the chat list
   on every platform, 52 points wide and a shade darker than the list:
-  Chats, Backroom, Calls and Deleted at the top, the one on screen lit (Calls
-  and Starred are left through Chats or Escape, never toggled); Starred, Archived and
-  Locked (while there are such chats; they open in the list column),
+  Chats, Calls and Deleted at the top, the one on screen lit (Calls
+  and Starred are left through Chats or Escape, never toggled); Starred,
+  Backroom, Archived and Locked (while there are such chats; they open in the list column),
   Settings and our own avatar at the bottom. While the list is hidden the
   chats' avatars fill it between the two (`chats::compact_list`); beside the
   list they would only repeat it. On macOS the traffic lights reach
@@ -144,7 +144,17 @@ protocol. These notes are for coding agents and new contributors.
   the archive with SQLCipher and a random key stored in the OS keyring. Plaintext
   migration checkpoints the old WAL and verifies an encrypted staging file before
   atomic replacement. A locked or missing key stops linking; never fall back to
-  a disposable archive. Tests use fixtures and mock credentials only.
+  a disposable archive. Account-owned zeroizing keys also unlock background
+  Deleted and export readers, without another Keychain request.
+  Background Deleted refreshes do not add loading labels or change layout;
+  revision pagination uses an invisible viewport sentinel. Scroll anchors use
+  the rendered viewport offset, so refresh corrections cannot undo user input.
+  Deleted bubbles show their status once and combine sent and deletion-receipt
+  times in one footer; stored notices remain intact for export.
+  Unlinked slots create no permanent capture journal until pairing state is
+  flushed. A per-bot durability gate holds incoming batches until capture is
+  ready and fails closed on initialization failure or retirement. Tests use
+  fixtures and mock credentials only.
 - `src/model.rs` holds the app's own types. Views never touch a protobuf;
   the worker translates in `classify()` and `parse_conversation()`.
 - A motion photo is a photo plus a short clip sent as a second message in an
@@ -282,7 +292,8 @@ protocol. These notes are for coding agents and new contributors.
   camera, else our photo, with a muted sign when we are muted, and
   `request_peer_keyframe` does nothing in a group call. A call link
   (`safety::call_link`, `/voice/`, `/audio/` or `/video/`) clicked in a message
-  is joined with `voip().call_link(token, ..)` on a task of its own, since the
+  opens a confirmation showing its actual URL, mode and devices. Join starts
+  `voip().call_link(token, ..)` on a task of its own, since the
   waiting room may hold it indefinitely; its answer returns as
   `CallRuntimeEvent::LinkJoined`, and hanging up aborts it. Such a call has an
   empty chat and `GroupCall::link`, and its local entry is filed under
@@ -667,8 +678,8 @@ protocol. These notes are for coding agents and new contributors.
   `ui::show` draws only the lock screen, `App::apply` drops every action
   outside `allowed_while_locked` (a clicked notification's message waits for
   the unlock), `window_focused` stays false so nothing is marked read, and
-  notifications say only "New message". Unlinking (`LoggedOut`) forgets the
-  password, which is how a forgotten one is recovered.
+  notifications say only "New message". Forgotten-password recovery persists the
+  pending account IDs and releases the lock after every worker confirms cleanup.
 - Private read-state writes all use the `regular_low` app-state collection.
   `backend::read_sync` permits one at a time and backs off the whole queue after
   failure; per-chat retry queues would repeatedly rebuild the same failed
@@ -765,8 +776,10 @@ release branches speculatively.
 Never use em dashes in user-facing writing, including agent responses. Use
 commas, colons, parentheses, or full stops.
 
-The owner uses an Apple Silicon Mac. Build and ad-hoc sign with
+The owner uses an Apple Silicon Mac. Build and certificate-sign with
 `scripts/build-wassup-macos.sh`, which calls `packaging/macos/bundle.sh`.
+Use the sole valid Apple Development identity or an explicit valid
+`CODESIGN_IDENTITY`. Private builds must not fall back to ad-hoc signing.
 Keep the supplied icon artwork and licence attribution. A local build does
 not authorize a commit, push, tag, public release, or upload. Only the owner's
 explicit instruction authorizes those actions.

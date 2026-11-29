@@ -409,54 +409,65 @@ impl reqwest::dns::Resolve for GuardedResolver {
 }
 
 /// The body up to `limit` bytes, and whether more followed.
-async fn read_body(mut response: reqwest::Response, limit: usize) -> Option<(Vec<u8>, bool)> {
+pub(super) async fn read_body(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Option<(Vec<u8>, bool)> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.ok()? {
-        body.extend_from_slice(&chunk);
-        if body.len() > limit {
-            body.truncate(limit);
+        let remaining = limit - body.len();
+        if chunk.len() > remaining {
+            body.extend_from_slice(&chunk[..remaining]);
             return Some((body, true));
         }
+        body.extend_from_slice(&chunk);
     }
     Some((body, false))
 }
 
-/// Makes SOCKS proxies resolve the target name themselves, so it is never
-/// looked up on this computer. Credentials and other schemes are unchanged.
-fn proxy_url_for_preview(url: &str) -> String {
-    if let Some(rest) = url.strip_prefix("socks5://") {
-        format!("socks5h://{rest}")
-    } else if let Some(rest) = url.strip_prefix("socks4://") {
-        format!("socks4a://{rest}")
-    } else {
-        url.to_owned()
-    }
+/// The resolver and proxy exemption must belong to the URL actually dialed.
+pub(super) async fn public_get(
+    url: reqwest::Url,
+    permitted: fn(&reqwest::Url) -> bool,
+) -> Option<reqwest::Response> {
+    let client = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .dns_resolver(Arc::new(GuardedResolver))
+        .build()
+        .ok()?;
+    get_on_public_route(&client, url, permitted, |host| {
+        matches!(crate::proxy::route(host), Ok(None))
+    })
+    .await
 }
 
-fn client(url: &reqwest::Url) -> Option<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() > MAX_REDIRECTS || !literal_host_allowed(attempt.url()) {
-                attempt.stop()
-            } else {
-                attempt.follow()
-            }
-        }))
-        .no_proxy();
-    let proxied = if let Some(proxy) = crate::proxy::from_settings() {
-        builder = builder.proxy(reqwest::Proxy::all(proxy_url_for_preview(proxy.url())).ok()?);
-        true
-    } else if let Some(proxy) = url.host_str().and_then(crate::proxy::from_env) {
-        builder = builder.proxy(reqwest::Proxy::all(proxy_url_for_preview(proxy.url())).ok()?);
-        true
-    } else {
-        false
-    };
-    if !proxied {
-        builder = builder.dns_resolver(Arc::new(GuardedResolver));
+async fn get_on_public_route(
+    client: &reqwest::Client,
+    mut url: reqwest::Url,
+    permitted: fn(&reqwest::Url) -> bool,
+    direct: impl Fn(&str) -> bool,
+) -> Option<reqwest::Response> {
+    for _ in 0..=MAX_REDIRECTS {
+        if !literal_host_allowed(&url) || !permitted(&url) || !direct(url.host_str()?) {
+            return None;
+        }
+        let response = client.get(url.clone()).send().await.ok()?;
+        if !response.status().is_redirection() {
+            return Some(response);
+        }
+        url = url
+            .join(
+                response
+                    .headers()
+                    .get(reqwest::header::LOCATION)?
+                    .to_str()
+                    .ok()?,
+            )
+            .ok()?;
     }
-    builder.build().ok()
+    None
 }
 
 /// Read the page at `url` and, if it describes itself, its picture. Only the
@@ -476,9 +487,7 @@ async fn fetch_inner(url: String) -> Option<ComposedPreview> {
     if !literal_host_allowed(&parsed) {
         return None;
     }
-    let client = client(&parsed)?;
-
-    let response = client.get(parsed).send().await.ok()?;
+    let response = public_get(parsed, |_| true).await?;
     if !response.status().is_success() {
         return None;
     }
@@ -507,7 +516,7 @@ async fn fetch_inner(url: String) -> Option<ComposedPreview> {
     }
 
     let thumbnail = match meta.image.as_deref() {
-        Some(image) => fetch_image(&client, image).await,
+        Some(image) => fetch_image(image).await,
         None => None,
     };
     Some(ComposedPreview {
@@ -520,13 +529,13 @@ async fn fetch_inner(url: String) -> Option<ComposedPreview> {
     })
 }
 
-async fn fetch_image(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
+async fn fetch_image(url: &str) -> Option<Vec<u8>> {
     let url = reqwest::Url::parse(url).ok()?;
     // A literal address skips the resolver, so check it here.
     if !literal_host_allowed(&url) {
         return None;
     }
-    let response = client.get(url).send().await.ok()?;
+    let response = public_get(url, |_| true).await?;
     if !response.status().is_success() {
         return None;
     }
@@ -564,18 +573,81 @@ mod tests {
         assert_eq!(decode("&nosuch; &AMP;"), "&nosuch; &AMP;");
     }
 
-    #[test]
-    fn socks_proxies_resolve_names_remotely() {
-        assert_eq!(
-            proxy_url_for_preview("socks5://u:p@127.0.0.1:1080"),
-            "socks5h://u:p@127.0.0.1:1080"
+    #[tokio::test]
+    async fn redirects_and_metadata_images_each_need_their_own_direct_route() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = server.local_addr().unwrap();
+        let other = format!("http://picture.example:{}/image", address.port());
+        let page = |path| {
+            reqwest::Url::parse(&format!("http://page.example:{}{path}", address.port())).unwrap()
+        };
+        let html =
+            format!("<title>Local fixture</title><meta property='og:image' content='{other}'>");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve("page.example", address)
+            .resolve("picture.example", address)
+            .build()
+            .unwrap();
+        // Any unexpected connection is answered so a regression fails instead of hanging.
+        let (requests, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let service = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = server.accept().await {
+                let mut bytes = [0; 2048];
+                let n = stream.read(&mut bytes).await.unwrap();
+                let line = String::from_utf8_lossy(&bytes[..n]);
+                let path = line.split_whitespace().nth(1).unwrap().to_owned();
+                requests.send(path.clone()).unwrap();
+                let response = match path.as_str() {
+                    "/redirect" => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {other}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    _ => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                        html.len()
+                    ),
+                };
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let direct = |host: &str| host == "page.example";
+        assert!(
+            get_on_public_route(&client, page("/redirect"), |_| true, direct)
+                .await
+                .is_none()
         );
-        assert_eq!(
-            proxy_url_for_preview("socks4://127.0.0.1:1080"),
-            "socks4a://127.0.0.1:1080"
+        let response = get_on_public_route(&client, page("/page"), |_| true, direct)
+            .await
+            .unwrap();
+        let image = parse_page(&response.text().await.unwrap(), &page("/page"))
+            .image
+            .unwrap();
+        assert!(
+            get_on_public_route(
+                &client,
+                reqwest::Url::parse(&image).unwrap(),
+                |_| true,
+                direct
+            )
+            .await
+            .is_none()
         );
-        for kept in ["socks5h://u:p@h:1", "socks4a://h:1", "http://u:p@h:8080"] {
-            assert_eq!(proxy_url_for_preview(kept), kept);
+        service.abort();
+        assert_eq!(seen.try_recv().unwrap(), "/redirect");
+        assert_eq!(seen.try_recv().unwrap(), "/page");
+        assert!(seen.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_private_redirect_targets_and_non_http_links() {
+        for target in ["http://127.0.0.1/", "http://[::1]/", "file:///tmp/x"] {
+            assert!(
+                public_get(reqwest::Url::parse(target).unwrap(), |_| true)
+                    .await
+                    .is_none()
+            );
         }
     }
 

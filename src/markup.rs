@@ -202,10 +202,11 @@ pub fn paint_selectable(
 /// in a browser.
 pub fn links(text: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for span in parse(text, &[]) {
         if let Some(link) = span.link
             && !link.starts_with("mailto:")
-            && !found.contains(&link)
+            && seen.insert(link.clone())
         {
             found.push(link);
         }
@@ -230,6 +231,10 @@ pub fn name_mentions(text: &str, mentions: &[Mention]) -> String {
 }
 
 fn parse(text: &str, mentions: &[Mention]) -> Vec<Span> {
+    let mut by_user = std::collections::HashMap::new();
+    for mention in mentions {
+        by_user.entry(mention.user.as_str()).or_insert(mention);
+    }
     let mut spans = Vec::new();
     let mut in_block = false;
     let mut first = true;
@@ -284,7 +289,7 @@ fn parse(text: &str, mentions: &[Mention]) -> Vec<Span> {
             if span.mono {
                 spans.push(span);
             } else {
-                spans.extend(link_and_mention(span, mentions));
+                spans.extend(link_and_mention(span, &by_user));
             }
         }
     }
@@ -297,6 +302,14 @@ fn inline(line: &str) -> Vec<Span> {
     let mut spans = Vec::new();
     let mut run = String::new();
     // bold, italic, strike
+    let mut last_closer = [None; 3];
+    for (i, ch) in chars.iter().enumerate() {
+        if let Some(index) = ['*', '_', '~'].iter().position(|marker| marker == ch)
+            && is_closer(&chars, i)
+        {
+            last_closer[index] = Some(i);
+        }
+    }
     let mut flags = [false; 3];
     let flush = |run: &mut String, spans: &mut Vec<Span>, flags: [bool; 3]| {
         if !run.is_empty() {
@@ -357,7 +370,7 @@ fn inline(line: &str) -> Vec<Span> {
                     i += 1;
                     continue;
                 }
-            } else if is_opener(&chars, i) && has_closer(&chars, i + 1, c) {
+            } else if is_opener(&chars, i) && last_closer[index].is_some_and(|last| last > i) {
                 flush(&mut run, &mut spans, flags);
                 flags[index] = true;
                 i += 1;
@@ -385,14 +398,11 @@ fn is_closer(chars: &[char], i: usize) -> bool {
     before_ok && after_ok
 }
 
-fn has_closer(chars: &[char], from: usize, marker: char) -> bool {
-    (from..chars.len()).any(|j| chars[j] == marker && is_closer(chars, j))
-}
-
 /// Splits a plain span around web addresses and mentions.
-fn link_and_mention(span: Span, mentions: &[Mention]) -> Vec<Span> {
+fn link_and_mention(span: Span, mentions: &std::collections::HashMap<&str, &Mention>) -> Vec<Span> {
     let mut out = Vec::new();
     let text = span.text.as_str();
+    let mut next_phone = 0;
     let mut plain_start = 0;
     let mut i = 0;
     let bytes = text.as_bytes();
@@ -407,9 +417,11 @@ fn link_and_mention(span: Span, mentions: &[Mention]) -> Vec<Span> {
                 .next_back()
                 .is_some_and(|c| c.is_alphanumeric());
         if at_boundary {
-            if (bytes[i].is_ascii_digit() || matches!(bytes[i], b'+' | b'('))
+            if i >= next_phone
+                && (bytes[i].is_ascii_digit() || matches!(bytes[i], b'+' | b'('))
                 && let Some((end, digits, valid)) = phone_at(text, i)
             {
+                next_phone = end;
                 if valid {
                     push_plain(&mut out, &span, &text[plain_start..i]);
                     out.push(Span {
@@ -510,6 +522,9 @@ fn phone_at(text: &str, at: usize) -> Option<(usize, String, bool)> {
         }
         end = at + offset + c.len_utf8();
     }
+    if digits.is_empty() {
+        return Some((end, digits, false));
+    }
     while end > at && text[..end].ends_with([' ', '-', '(']) {
         end -= text[..end].chars().next_back()?.len_utf8();
     }
@@ -517,7 +532,7 @@ fn phone_at(text: &str, at: usize) -> Option<(usize, String, bool)> {
     let valid = digits.len() >= 7
         && digits.len() <= 15
         && following.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '@');
-    (!digits.is_empty()).then_some((
+    Some((
         end,
         if text[at..].starts_with('+') {
             format!("+{digits}")
@@ -534,16 +549,22 @@ fn push_plain(out: &mut Vec<Span>, template: &Span, text: &str) {
             text: text.to_owned(),
             link: None,
             mention: false,
-            ..template.clone()
+            bold: template.bold,
+            italic: template.italic,
+            strike: template.strike,
+            mono: template.mono,
+            quote: template.quote,
         });
     }
 }
 
-fn mention_at<'m>(text: &str, at: usize, mentions: &'m [Mention]) -> Option<(usize, &'m Mention)> {
+fn mention_at<'m>(
+    text: &str,
+    at: usize,
+    mentions: &std::collections::HashMap<&str, &'m Mention>,
+) -> Option<(usize, &'m Mention)> {
     if let Some(end) = crate::mentions::everyone_token_end(text, at)
-        && let Some(mention) = mentions
-            .iter()
-            .find(|mention| mention.user == crate::mentions::ALL_USER)
+        && let Some(mention) = mentions.get(crate::mentions::ALL_USER)
     {
         return Some((end, mention));
     }
@@ -552,35 +573,38 @@ fn mention_at<'m>(text: &str, at: usize, mentions: &'m [Mention]) -> Option<(usi
     if digits.len() < 5 {
         return None;
     }
-    let mention = mentions.iter().find(|mention| mention.user == digits)?;
+    let mention = mentions.get(digits.as_str())?;
     Some((at + 1 + digits.len(), mention))
 }
 
 /// Parses a web or email address at `at` and returns its end and target.
 fn link_at(text: &str, at: usize) -> Option<(usize, String)> {
     let rest = &text[at..];
-    // Brackets opened inside the address belong to it, as in
-    // `https://en.wikipedia.org/wiki/Rust_(programming_language)`; a closing
-    // one without its opener closes the text around it: `(see example.com)`.
-    let (mut parens, mut squares) = (0usize, 0usize);
-    let token_end = rest
-        .find(|c: char| {
-            let depth = match c {
-                '(' | ')' => &mut parens,
-                '[' | ']' => &mut squares,
-                _ => return c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '{' | '}'),
-            };
-            if matches!(c, '(' | '[') {
-                *depth += 1;
-                false
-            } else if *depth > 0 {
-                *depth -= 1;
-                false
-            } else {
-                true
-            }
-        })
-        .unwrap_or(rest.len());
+    // A complete DNS name or email address fits in 320 bytes. Only scan
+    // farther once a scheme or a complete host before a path/port guarantees
+    // that this long token will be consumed in a single pass.
+    const AUTHORITY_WINDOW: usize = 320;
+    let probe = &rest[..rest.floor_char_boundary(rest.len().min(AUTHORITY_WINDOW))];
+    let probe_end = link_token_end(probe);
+    let token_end = if probe_end == probe.len() && probe.len() < rest.len() {
+        let explicit = ["http://", "https://", "www.", "mailto:"]
+            .iter()
+            .any(|prefix| {
+                probe
+                    .get(..prefix.len())
+                    .is_some_and(|part| part.eq_ignore_ascii_case(prefix))
+            });
+        if !explicit
+            && !probe
+                .split_once(['/', ':'])
+                .is_some_and(|(host, _)| is_domain(host))
+        {
+            return None;
+        }
+        link_token_end(rest)
+    } else {
+        probe_end
+    };
     let mut token = &rest[..token_end];
     while let Some(stripped) = token.strip_suffix(['.', ',', ';', ':', '!', '?', '*', '_', '~']) {
         token = stripped;
@@ -611,6 +635,30 @@ fn link_at(text: &str, at: usize) -> Option<(usize, String)> {
         return Some((end, format!("https://{token}")));
     }
     None
+}
+
+fn link_token_end(rest: &str) -> usize {
+    // Brackets opened inside the address belong to it, as in
+    // `https://en.wikipedia.org/wiki/Rust_(programming_language)`; a closing
+    // one without its opener closes the text around it: `(see example.com)`.
+    let (mut parens, mut squares) = (0usize, 0usize);
+    rest.find(|c: char| {
+        let depth = match c {
+            '(' | ')' => &mut parens,
+            '[' | ']' => &mut squares,
+            _ => return c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '{' | '}'),
+        };
+        if matches!(c, '(' | '[') {
+            *depth += 1;
+            false
+        } else if *depth > 0 {
+            *depth -= 1;
+            false
+        } else {
+            true
+        }
+    })
+    .unwrap_or(rest.len())
 }
 
 /// Whether a token is a hostname without a scheme.
@@ -783,6 +831,31 @@ mod tests {
             .into_iter()
             .map(|span| (span.text, span.bold, span.italic, span.strike, span.mono))
             .collect()
+    }
+
+    #[test]
+    fn unpaired_openers_stay_literal_on_long_lines() {
+        let text = "*a _b ~c ".repeat(4000);
+        assert_eq!(plain(&text, &[]), text);
+        assert_eq!(plain("*bold* _italic_ ~strike~", &[]), "bold italic strike");
+    }
+
+    #[test]
+    fn long_punctuation_runs_do_not_hide_real_links_or_numbers() {
+        let invalid = "a-".repeat(20000);
+        let padding = "(".repeat(20000);
+        let tail = "segment/".repeat(1000);
+        let text = format!(
+            "{invalid} {padding} text 1234567 https://example.org/{tail} example.com/{tail}"
+        );
+        assert_eq!(
+            links(&text),
+            vec![
+                "tel:1234567".to_owned(),
+                format!("https://example.org/{tail}"),
+                format!("https://example.com/{tail}")
+            ]
+        );
     }
 
     #[test]

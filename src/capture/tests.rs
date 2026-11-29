@@ -5,6 +5,118 @@ use whatsapp_rust::types::message::MessageSource;
 const CHAT: &str = "15550001111@s.whatsapp.net";
 
 #[test]
+fn legacy_forwarded_capture_requeues_the_wrong_rendition_and_retains_the_verified_copy() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = root.path().join("capture");
+    let capture = Capture::open(&storage, "synthetic").unwrap();
+    let preview = root.path().join("same.jpg");
+    fs::write(&preview, b"private bytes").unwrap();
+    let container = media::copy_outgoing(&capture, &preview).unwrap();
+    let public_chat = "100@s.whatsapp.net";
+    let private_chat = "101@s.whatsapp.net";
+    let original = |bytes: &[u8]| {
+        let mut image = wa::message::ImageMessage::default();
+        image.file_sha256 = Some(Sha256::digest(bytes).to_vec());
+        let mut msg = wa::Message::default();
+        msg.image_message = MessageField::some(image);
+        msg
+    };
+    for (chat, expected) in [
+        (private_chat, b"private bytes".as_slice()),
+        (public_chat, b"public rendition"),
+    ] {
+        capture
+            .record_entries(&[(
+                CaptureEvent {
+                    event_id: "forward".into(),
+                    message_id: "forward".into(),
+                    direction: "outgoing".into(),
+                    chat: chat.into(),
+                    kind: "outgoing_pending".into(),
+                    raw: original(expected).encode_to_vec(),
+                    ..Default::default()
+                },
+                Some(container.clone()),
+            )])
+            .unwrap();
+    }
+    capture
+        .inner
+        .connection
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM capture_migrations", [])
+        .unwrap();
+    drop(capture);
+    let capture = Capture::open(&storage, "synthetic").unwrap();
+    assert!(
+        !capture
+            .attachment_in_chats(&container, &[public_chat.into()])
+            .unwrap()
+    );
+    assert!(
+        capture
+            .attachment_in_chats(&container, &[private_chat.into()])
+            .unwrap()
+    );
+    let public = root.path().join("public-export");
+    capture
+        .export_readable(&public, &[public_chat.into()])
+        .unwrap();
+    assert_eq!(public.join("media").read_dir().unwrap().count(), 0);
+    let recovered = capture.claim_media_job().unwrap().unwrap();
+    assert_eq!(recovered.raw, original(b"public rendition").encode_to_vec());
+    let private = root.path().join("verified-export");
+    capture
+        .export_readable(&private, &[private_chat.into()])
+        .unwrap();
+    let files: Vec<_> = private
+        .join("media")
+        .read_dir()
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1);
+    assert_eq!(fs::read(&files[0]).unwrap(), b"private bytes");
+    // The capture writer checks the bytes of new outgoing rows too.
+    let mut row = crate::archive::tests::message(public_chat, "new", 10, true);
+    row.content = crate::model::Content::Document {
+        file_name: "same.jpg".into(),
+        caption: None,
+        pages: None,
+        media: crate::model::Media {
+            mime: "image/jpeg".into(),
+            path: Some(preview.clone()),
+            size: 13,
+            width: None,
+            height: None,
+            album: None,
+            state: crate::model::MediaState::Idle,
+        },
+    };
+    let raw = original(b"public rendition").encode_to_vec();
+    capture.record_outgoing(&row, &raw).unwrap();
+    assert!(capture.claim_media_job().unwrap().is_some());
+    fs::write(&preview, b"public rendition").unwrap();
+    row.id = "verified".into();
+    capture.record_outgoing(&row, &raw).unwrap();
+    assert!(capture.claim_media_job().unwrap().is_none());
+    let export = root.path().join("new-public-export");
+    capture
+        .export_readable(&export, &[public_chat.into()])
+        .unwrap();
+    let published = export
+        .join("media")
+        .read_dir()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(fs::read(published).unwrap(), b"public rendition");
+}
+
+#[test]
 fn the_default_archive_is_wassup_in_the_user_home() {
     let expected = directories::BaseDirs::new()
         .map(|dirs| dirs.home_dir().join("Wassup"))

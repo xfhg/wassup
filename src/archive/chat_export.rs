@@ -21,15 +21,6 @@ pub struct Counts {
 }
 
 impl Archive {
-    /// A separate, verified SQLCipher reader. No migrations or new archive may be created.
-    pub(crate) fn export_reader(path: &Path) -> Result<Self> {
-        ensure!(path.is_file(), "The archive is unavailable");
-        let key = super::encryption::key_for(path)?;
-        Ok(Self {
-            connection: super::encryption::read_only(path, &key)?,
-        })
-    }
-
     /// Runs on a blocking task, never on the interface or the account's worker thread.
     pub(crate) fn export_chat(
         &self,
@@ -526,12 +517,62 @@ mod tests {
         let key = [42; 32];
         let archive = Archive::open_with_key(&path, &key).unwrap();
         archive.ensure_chat(CHAT, "Synthetic").unwrap();
-        let reader = super::super::encryption::read_only(&path, &key).unwrap();
-        assert!(reader.execute("DELETE FROM chats", []).is_err());
+        let reader = archive.reader().unwrap().open().unwrap();
+        assert!(reader.connection.execute("DELETE FROM chats", []).is_err());
         assert!(super::super::encryption::read_only(&path, &[1; 32]).is_err());
         let absent = directory.path().join("absent.db");
         assert!(super::super::encryption::read_only(&absent, &key).is_err());
         assert!(!absent.exists());
         assert!(archive.chat(CHAT).unwrap().is_some());
+        assert!(Archive::in_memory().unwrap().reader().is_err());
+        let handle = archive.reader().unwrap();
+        drop(reader);
+        drop(archive);
+        std::fs::remove_file(&path).unwrap();
+        assert!(handle.open().is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn background_readers_keep_account_keys_and_paths_separate() {
+        let directory = tempfile::tempdir().unwrap();
+        let first_path = directory.path().join("first.db");
+        let second_path = directory.path().join("second.db");
+        let first = Archive::open_with_key(&first_path, &[1; 32]).unwrap();
+        let second = Archive::open_with_key(&second_path, &[2; 32]).unwrap();
+        first.ensure_chat(CHAT, "First account").unwrap();
+        second.ensure_chat(CHAT, "Second account").unwrap();
+        assert_eq!(
+            first
+                .reader()
+                .unwrap()
+                .open()
+                .unwrap()
+                .chat(CHAT)
+                .unwrap()
+                .unwrap()
+                .name,
+            "First account"
+        );
+        assert_eq!(
+            second
+                .reader()
+                .unwrap()
+                .open()
+                .unwrap()
+                .chat(CHAT)
+                .unwrap()
+                .unwrap()
+                .name,
+            "Second account"
+        );
+        drop(first);
+        drop(second);
+        let handle = Archive::open_with_key(&first_path, &[1; 32])
+            .unwrap()
+            .reader()
+            .unwrap();
+        std::fs::copy(&second_path, &first_path).unwrap();
+        assert!(handle.open().is_err());
     }
 }

@@ -533,6 +533,9 @@ pub struct Settings {
     /// Salted, slow verifier of the app lock password
     /// ([`crate::app_lock::verifier`]); `None` leaves the app lock off.
     pub app_lock_hash: Option<String>,
+    /// Slots still requiring verified local cleanup after forgotten-password recovery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery_accounts: Vec<String>,
     /// How long Wassup may go unused before the app lock locks it.
     pub app_lock_after: AutoLock,
     /// Last window width in logical pixels (points at zoom 1), remembered
@@ -602,6 +605,7 @@ impl Default for Settings {
             chat_lock_code_hash: None,
             chat_lock_hint_dismissed: false,
             app_lock_hash: None,
+            recovery_accounts: Vec::new(),
             app_lock_after: AutoLock::default(),
             window_width: None,
             window_height: None,

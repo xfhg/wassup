@@ -1,9 +1,11 @@
 #!/bin/bash
-# Build and ad-hoc sign the private macOS app. Does not install or launch it.
+# Build and certificate-sign the private macOS app. Does not install or launch it.
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$repo"
+CODESIGN_IDENTITY="$(python3 "$repo/packaging/macos/signing_identity.py")"
+export CODESIGN_IDENTITY
 build_target="${WASSUP_TARGET:-aarch64-apple-darwin}"
 build_directory="${CARGO_TARGET_DIR:-$repo/target}"
 # Keep Cargo and the bundler on the same directory even if Cargo config sets one.

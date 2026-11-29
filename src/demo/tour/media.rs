@@ -102,7 +102,7 @@ pub fn populate(app: &mut App) -> Result<()> {
             still: Some(stock::save(&dir, &format!("reaction-{index}.jpg"), still)),
             animated: Some(animated.clone()),
             animated_source: None,
-            mp4: String::new(),
+
             width: 320,
             height: 240,
         })

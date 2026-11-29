@@ -10,13 +10,14 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use rodio::Source;
-use rodio::buffer::SamplesBuffer;
 
 use crate::backend::Waker;
 use crate::voice;
 
 /// Maximum recording length. The phone uses a shorter limit.
 const LONGEST_RECORDING: Duration = Duration::from_secs(15 * 60);
+pub(crate) const PLAYBACK_SAMPLES: usize =
+    LONGEST_RECORDING.as_secs() as usize * voice::RATE as usize;
 
 fn mono() -> NonZero<u16> {
     NonZero::<u16>::MIN
@@ -112,11 +113,6 @@ pub struct Player {
     decoding: Option<Decoding>,
     /// Playback speed applied to the current clip and to later ones.
     speed: f32,
-    /// Time-compressed copies of the loaded clip, one per speed already
-    /// built, dropped when the clip changes.
-    stretches: Vec<(f32, Arc<Vec<f32>>)>,
-    /// Compression being built for the loaded message.
-    stretching: Option<Stretching>,
     /// Generated waveforms for clips that did not include one.
     bars: HashMap<String, Vec<u8>>,
     /// Message whose clip just played to its end, waiting to be taken.
@@ -126,8 +122,6 @@ pub struct Player {
 struct Loaded {
     message: String,
     samples: Arc<Vec<f32>>,
-    /// Samples queued in the sink: the clip itself or its compression.
-    buffer: Arc<Vec<f32>>,
     /// Speed the queued buffer represents; 1 plays the clip as recorded.
     factor: f32,
     /// Restart position in the clip's own timeline.
@@ -135,22 +129,6 @@ struct Loaded {
     paused: bool,
     done: bool,
 }
-
-struct Stretching {
-    factor: f32,
-    slot: StretchedSlot,
-    /// Set when this job is replaced or the clip changes, so the worker
-    /// stops instead of piling up behind the next one.
-    cancelled: Arc<AtomicBool>,
-}
-
-impl Drop for Stretching {
-    fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Relaxed);
-    }
-}
-
-type StretchedSlot = Arc<Mutex<Option<Arc<Vec<f32>>>>>;
 
 struct Decoding {
     message: String,
@@ -168,8 +146,6 @@ impl Player {
             loaded: None,
             decoding: None,
             speed: SPEEDS[0],
-            stretches: Vec::new(),
-            stretching: None,
             bars: HashMap::new(),
             finished: None,
         }
@@ -182,15 +158,12 @@ impl Player {
 
     /// Sets the playback speed for the clip playing now and for later ones.
     ///
-    /// Speeds above 1x play a time-compressed copy of the clip, once it has
-    /// been built, so the voice keeps its pitch. Until then playback
-    /// continues at the speed already queued. Any other speed, such as a
+    /// Speeds above 1x compress samples as they play to keep pitch. Any other speed, such as a
     /// hand-edited setting, snaps to the nearest one in [`SPEEDS`], so a speed
     /// control always shows it. Returns the speed that applies.
     pub fn set_speed(&mut self, speed: f32) -> f32 {
         self.speed = supported_speed(speed);
         self.apply_speed();
-        self.ensure_stretch();
         self.speed
     }
 
@@ -202,39 +175,20 @@ impl Player {
         })
     }
 
-    /// The samples that play at `speed` and the speed they represent: the
-    /// clip itself at 1x, its compression once built, and otherwise whatever
-    /// is queued, so a speed still building does not drop playback to 1x.
-    fn buffer_for(
-        loaded: &Loaded,
-        stretches: &[(f32, Arc<Vec<f32>>)],
-        speed: f32,
-    ) -> (Arc<Vec<f32>>, f32) {
-        if speed <= 1.0 {
-            return (Arc::clone(&loaded.samples), 1.0);
-        }
-        match stretches.iter().find(|(factor, _)| *factor == speed) {
-            Some((factor, compressed)) => (Arc::clone(compressed), *factor),
-            None => (Arc::clone(&loaded.buffer), loaded.factor),
-        }
-    }
-
     /// Restarts playback on the buffer for the current speed, keeping the
     /// position, when it differs from what is queued.
     fn apply_speed(&mut self) {
         let Some(loaded) = self.loaded.as_ref() else {
             return;
         };
-        let (wanted, factor) = Self::buffer_for(loaded, &self.stretches, self.speed);
         if self.output.is_none() {
             // A paused clip can change speed without reopening the device.
             if let Some(loaded) = self.loaded.as_mut() {
-                loaded.buffer = wanted;
-                loaded.factor = factor;
+                loaded.factor = self.speed;
             }
             return;
         }
-        if Arc::ptr_eq(&wanted, &loaded.buffer) {
+        if self.speed == loaded.factor {
             return;
         }
         let total = clip_length(loaded.samples.len());
@@ -252,52 +206,6 @@ impl Player {
             if let Some(loaded) = self.loaded.as_mut() {
                 loaded.paused = true;
             }
-        }
-    }
-
-    /// Builds the compression for the current speed in the background, if it
-    /// is still missing. Replacing an outstanding job cancels it, and so does
-    /// going back to 1x, which needs none.
-    fn ensure_stretch(&mut self) {
-        let factor = self.speed;
-        if factor <= 1.0 {
-            self.stretching = None;
-            return;
-        }
-        if self.stretches.iter().any(|(built, _)| *built == factor)
-            || self
-                .stretching
-                .as_ref()
-                .is_some_and(|job| job.factor == factor)
-        {
-            return;
-        }
-        let Some(loaded) = &self.loaded else {
-            return;
-        };
-        let samples = Arc::clone(&loaded.samples);
-        let waker = self.waker.clone();
-        let slot: StretchedSlot = Default::default();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let thread_slot = Arc::clone(&slot);
-        let thread_cancelled = Arc::clone(&cancelled);
-        let spawned = std::thread::Builder::new()
-            .name("voice-stretch".to_owned())
-            .spawn(move || {
-                let Some(compressed) =
-                    crate::timestretch::speed_up_unless(&samples, factor, &thread_cancelled)
-                else {
-                    return;
-                };
-                *thread_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(compressed));
-                waker.wake();
-            });
-        if spawned.is_ok() {
-            self.stretching = Some(Stretching {
-                factor,
-                slot,
-                cancelled,
-            });
         }
     }
 
@@ -342,8 +250,6 @@ impl Player {
         self.output = None;
         self.loaded = None;
         self.decoding = None;
-        self.stretches.clear();
-        self.stretching = None;
         // A clip the reader stopped is not one that played to its end.
         self.finished = None;
     }
@@ -371,7 +277,6 @@ impl Player {
         let samples = Arc::new(vec![0.0; 48_000 * 4]);
         self.loaded = Some(Loaded {
             message: message.to_owned(),
-            buffer: samples.clone(),
             samples,
             factor: 1.0,
             base: Duration::from_secs(1),
@@ -460,7 +365,6 @@ impl Player {
                 .or_insert_with(|| voice::waveform(&samples));
             self.loaded = Some(Loaded {
                 message,
-                buffer: Arc::clone(&samples),
                 factor: 1.0,
                 samples,
                 base: Duration::ZERO,
@@ -468,18 +372,6 @@ impl Player {
                 done: false,
             });
             self.restart(start)?;
-            self.ensure_stretch();
-        }
-        let compressed = self
-            .stretching
-            .as_ref()
-            .and_then(|job| job.slot.lock().unwrap_or_else(|p| p.into_inner()).take());
-        if let Some(samples) = compressed {
-            let factor = self.stretching.take().expect("just seen").factor;
-            self.stretches.push((factor, samples));
-            self.apply_speed();
-            // The speed may have moved on while this compression built.
-            self.ensure_stretch();
         }
         self.recover_output()?;
         let ended = match (&mut self.loaded, &self.output) {
@@ -543,7 +435,9 @@ impl Player {
         let spawned = std::thread::Builder::new()
             .name("voice-decode".to_owned())
             .spawn(move || {
-                let result = decode_file(&path);
+                let result = decode_file(&path, PLAYBACK_SAMPLES, &|| {
+                    Arc::strong_count(&thread_slot) == 1
+                });
                 *thread_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(result);
                 waker.wake();
             });
@@ -565,7 +459,8 @@ impl Player {
         };
         // The sink always plays at 1x: running it faster sharpens the voice,
         // so speeds above 1x queue a time-compressed copy of the clip.
-        let (buffer, factor) = Self::buffer_for(loaded, &self.stretches, self.speed);
+        let buffer = &loaded.samples;
+        let factor = self.speed;
         let total = clip_length(loaded.samples.len());
         let offset = ((fraction.clamp(0.0, 1.0) * buffer.len() as f32) as usize).min(buffer.len());
         if self.output.is_none() {
@@ -576,13 +471,20 @@ impl Player {
         }
         let (_, sink) = self.output.as_ref().expect("just opened");
         sink.clear();
-        sink.append(SamplesBuffer::new(
-            mono(),
-            rate(),
-            buffer[offset..].to_vec(),
-        ));
+        let source = SharedSamples {
+            samples: Arc::clone(buffer),
+            offset,
+        };
+        let stream: Box<dyn Iterator<Item = f32> + Send + Sync> = if factor > 1.0 {
+            Box::new(crate::timestretch::Stream::new(source, 1, factor))
+        } else {
+            Box::new(source)
+        };
+        sink.append(PlaybackSource {
+            stream,
+            duration: clip_length(buffer.len() - offset).div_f32(factor),
+        });
         sink.play();
-        loaded.buffer = buffer;
         loaded.factor = factor;
         loaded.base =
             Duration::from_secs_f64(fraction.clamp(0.0, 1.0) as f64 * total.as_secs_f64());
@@ -611,22 +513,133 @@ fn clip_length(samples: usize) -> Duration {
 
 /// Decodes a file to mono 48 kHz samples. OGG/Opus uses `voice`; other
 /// supported formats use rodio.
-fn decode_file(path: &Path) -> Result<Vec<f32>, String> {
-    let bytes =
-        std::fs::read(path).map_err(|error| format!("Could not read the audio: {error}"))?;
-    if bytes.starts_with(b"OggS")
-        && let Ok(samples) = voice::decode(&bytes)
-    {
-        return Ok(samples);
-    }
+fn decode_file(
+    path: &Path,
+    limit: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<f32>, String> {
+    use std::io::{BufRead, Read, Seek};
     let file =
         std::fs::File::open(path).map_err(|error| format!("Could not read the audio: {error}"))?;
-    let decoder = rodio::Decoder::new(std::io::BufReader::new(file))
-        .map_err(|error| format!("Could not decode the audio: {error}"))?;
+    let mut reader = std::io::BufReader::new(file);
+    if reader
+        .fill_buf()
+        .map_err(|e| e.to_string())?
+        .starts_with(b"OggS")
+    {
+        const MAX_OGG_BYTES: u64 = 64 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        if reader
+            .get_ref()
+            .metadata()
+            .map_err(|e| e.to_string())?
+            .len()
+            > MAX_OGG_BYTES
+        {
+            return Err("Encoded audio is too large".into());
+        }
+        reader
+            .by_ref()
+            .take(MAX_OGG_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX_OGG_BYTES {
+            return Err("Encoded audio is too large".into());
+        }
+        match voice::decode_limited(&bytes, limit, cancelled) {
+            Ok(samples) => return Ok(samples),
+            Err(error) if error == voice::TOO_LONG || cancelled() => return Err(error),
+            Err(_) => reader.rewind().map_err(|e| e.to_string())?,
+        }
+    }
+    let decoder =
+        rodio::Decoder::new(reader).map_err(|e| format!("Could not decode the audio: {e}"))?;
     let channels = decoder.channels().get();
     let rate = decoder.sample_rate().get();
-    let interleaved: Vec<f32> = decoder.collect();
-    Ok(voice::mono_at_rate(&interleaved, channels, rate))
+    collect_audio(decoder, channels, rate, limit, cancelled)
+}
+
+/// Downmix each input frame and interpolate directly into bounded 48 kHz output.
+fn collect_audio(
+    mut input: impl Iterator<Item = f32>,
+    channels: u16,
+    rate: u32,
+    limit: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<f32>, String> {
+    if channels == 0 || rate == 0 || channels > 32 || rate > 384_000 {
+        return Err("Unsupported audio format".into());
+    }
+    let mut next_frame = || {
+        let mut sum = 0.0;
+        for _ in 0..channels {
+            sum += input.next()?;
+        }
+        Some(sum / f32::from(channels))
+    };
+    let mut out = Vec::new();
+    let Some(mut previous) = next_frame() else {
+        return Ok(out);
+    };
+    let mut frame = 0u64;
+    loop {
+        if frame.is_multiple_of(1024) && cancelled() {
+            return Err("Playback stopped".into());
+        }
+        let next = next_frame();
+        let end = (frame + 1) * u64::from(voice::RATE);
+        let mut point = out.len() as u64 * u64::from(rate);
+        while point < end && (next.is_some() || (out.len() as u64) < end / u64::from(rate)) {
+            voice::reserve_samples(&mut out, 1, limit)?;
+            let mix = (point - frame * u64::from(voice::RATE)) as f32 / voice::RATE as f32;
+            out.push(previous + (next.unwrap_or(previous) - previous) * mix);
+            point += u64::from(rate);
+        }
+        let Some(sample) = next else {
+            break;
+        };
+        previous = sample;
+        frame += 1;
+    }
+    Ok(out)
+}
+
+struct SharedSamples {
+    samples: Arc<Vec<f32>>,
+    offset: usize,
+}
+impl Iterator for SharedSamples {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        let sample = *self.samples.get(self.offset)?;
+        self.offset += 1;
+        Some(sample)
+    }
+}
+
+struct PlaybackSource {
+    stream: Box<dyn Iterator<Item = f32> + Send + Sync>,
+    duration: Duration,
+}
+impl Iterator for PlaybackSource {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        self.stream.next()
+    }
+}
+impl Source for PlaybackSource {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> NonZero<u16> {
+        mono()
+    }
+    fn sample_rate(&self) -> NonZero<u32> {
+        rate()
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        Some(self.duration)
+    }
 }
 
 type Outcome = Arc<Mutex<Option<Result<Vec<f32>, String>>>>;
@@ -1406,35 +1419,46 @@ mod tests {
     }
 
     #[test]
-    fn a_speed_still_building_keeps_the_queued_one() {
-        let samples = Arc::new(vec![0.0; 12]);
-        let one_and_a_half = Arc::new(vec![0.0; 8]);
-        let double = Arc::new(vec![0.0; 6]);
-        let loaded = Loaded {
-            message: "clip".to_owned(),
-            samples: Arc::clone(&samples),
-            buffer: Arc::clone(&one_and_a_half),
-            factor: 1.5,
-            base: Duration::ZERO,
-            paused: false,
-            done: false,
-        };
-        let mut stretches = vec![(1.5, Arc::clone(&one_and_a_half))];
+    fn opus_limit_is_terminal_and_keeps_the_download() {
+        let bytes = voice::encode(&vec![0.1; 9600]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fixture.ogg");
+        std::fs::write(&file, &bytes).unwrap();
+        assert_eq!(
+            decode_file(&file, 128, &|| false).unwrap_err(),
+            voice::TOO_LONG
+        );
+        assert!(decode_file(&file, 12000, &|| false).is_ok());
+        assert_eq!(std::fs::read(file).unwrap(), bytes);
+    }
 
-        let (buffer, factor) = Player::buffer_for(&loaded, &stretches, 2.0);
-        assert!(Arc::ptr_eq(&buffer, &one_and_a_half));
-        assert_eq!(factor, 1.5);
-
-        stretches.push((2.0, Arc::clone(&double)));
-        let (buffer, factor) = Player::buffer_for(&loaded, &stretches, 2.0);
-        assert!(Arc::ptr_eq(&buffer, &double));
-        assert_eq!(factor, 2.0);
-        // Both built speeds stay available when cycling back.
-        let (buffer, _) = Player::buffer_for(&loaded, &stretches, 1.5);
-        assert!(Arc::ptr_eq(&buffer, &one_and_a_half));
-        let (buffer, factor) = Player::buffer_for(&loaded, &stretches, 1.0);
-        assert!(Arc::ptr_eq(&buffer, &samples));
-        assert_eq!(factor, 1.0);
+    #[test]
+    fn mp3_limit_counts_real_downmixed_resampled_output() {
+        // MPEG-1 Layer III, 128 kb/s, stereo, silent side information and data.
+        let mut frame = [0u8; 417];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0]);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fixture.mp3");
+        std::fs::write(&file, frame.repeat(12)).unwrap();
+        let samples = decode_file(&file, 20000, &|| false).unwrap();
+        assert!(samples.len() > 1000);
+        assert_eq!(
+            decode_file(&file, samples.len() - 1, &|| false).unwrap_err(),
+            voice::TOO_LONG
+        );
+        assert_eq!(
+            decode_file(&file, samples.len(), &|| false).unwrap().len(),
+            samples.len()
+        );
+        let stereo = vec![0.5; 200];
+        assert_eq!(
+            collect_audio(stereo.iter().copied(), 2, 24_000, 199, &|| false).unwrap_err(),
+            voice::TOO_LONG
+        );
+        assert_eq!(
+            collect_audio(stereo.into_iter(), 2, 24_000, 200, &|| false).unwrap(),
+            vec![0.5; 200]
+        );
     }
 
     #[test]
@@ -1443,7 +1467,6 @@ mod tests {
         let mut player = Player::new(Waker::default());
         player.loaded = Some(Loaded {
             message: "clip".to_owned(),
-            buffer: Arc::clone(&samples),
             samples,
             factor: 1.0,
             base: Duration::ZERO,
@@ -1474,18 +1497,16 @@ mod tests {
     }
 
     #[test]
-    fn going_back_to_one_x_cancels_the_outstanding_compression() {
-        let mut player = Player::new(Waker::default());
-        let cancelled = Arc::new(AtomicBool::new(false));
-        player.set_speed(2.0);
-        player.stretching = Some(Stretching {
-            factor: 2.0,
-            slot: Default::default(),
-            cancelled: Arc::clone(&cancelled),
-        });
-        player.set_speed(1.0);
-        assert!(player.stretching.is_none());
-        assert!(cancelled.load(Ordering::Relaxed));
+    fn seeking_shares_the_decoded_samples_and_streams_speed_changes() {
+        let samples = Arc::new(vec![1.0; 20000]);
+        let mut source = SharedSamples {
+            samples: Arc::clone(&samples),
+            offset: 10000,
+        };
+        assert!(Arc::ptr_eq(&samples, &source.samples));
+        assert_eq!(source.next(), Some(1.0));
+        let fast = crate::timestretch::Stream::new(source, 1, 2.0);
+        assert_eq!(fast.count(), 5000);
     }
 
     /// Plays a one-second test tone:

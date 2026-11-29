@@ -26,7 +26,28 @@ CREATE TABLE IF NOT EXISTS favorite_stickers (
     action BLOB,
     pushed INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS sticker_link (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    namespace TEXT NOT NULL
+);
 ";
+/// Older releases could adopt an unowned saved file on reconnect. Recover
+/// authenticated phone state again before any legacy row can be published.
+pub(super) fn link(connection: &rusqlite::Connection) -> Result<String> {
+    let tx = connection.unchecked_transaction()?;
+    tx.execute_batch("DELETE FROM stickers WHERE NOT EXISTS (SELECT 1 FROM sticker_link);
+        DELETE FROM favorite_stickers WHERE NOT EXISTS (SELECT 1 FROM sticker_link);
+        DELETE FROM removed_recent_stickers WHERE NOT EXISTS (SELECT 1 FROM sticker_link);
+        DELETE FROM meta WHERE (key='favorite_stickers_recovered_v1' OR key GLOB 'favorite_sticker_gone:*') AND NOT EXISTS (SELECT 1 FROM sticker_link);
+        INSERT OR IGNORE INTO sticker_link VALUES (1,lower(hex(randomblob(16))));")?;
+    let namespace = tx.query_row(
+        "SELECT namespace FROM sticker_link WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?;
+    tx.commit()?;
+    Ok(namespace)
+}
 
 /// One favorite sticker's sync state.
 #[derive(Clone, Debug, PartialEq)]
@@ -127,6 +148,14 @@ impl Archive {
         rows.collect()
     }
 
+    /// Only this link's explicit favorite state may expose files in the picker.
+    pub fn saved_sticker_hashes(&self) -> Result<std::collections::HashSet<String>> {
+        self.connection
+            .prepare("SELECT hash FROM favorite_stickers WHERE favorite=1")?
+            .query_map([], |row| row.get(0))?
+            .collect()
+    }
+
     /// Stickers that are favorites on the phone too, by content hash.
     pub fn favorite_stickers_from_phone(&self) -> Result<Vec<String>> {
         let mut statement = self.connection.prepare(
@@ -168,6 +197,29 @@ impl Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f032_legacy_sticker_only_rows_do_not_claim_an_empty_slot() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("archive.db");
+        let key = [0x55; 32];
+        let old = Archive::open_with_key(&file, &key).unwrap();
+        old.upsert_phone_sticker("former", b"fixture", 1, 0.0)
+            .unwrap();
+        old.remove_recent_sticker("retired", 2).unwrap();
+        old.set_favorite_sticker("legacy", true, 3, None, false)
+            .unwrap();
+        old.set_meta("favorite_sticker_gone:former", "123").unwrap();
+        old.set_meta("verified_media_cache_paths_v1", "1").unwrap();
+        old.connection
+            .execute("DELETE FROM sticker_link", [])
+            .unwrap();
+        drop(old);
+        let migrated = Archive::open_with_key(&file, &key).unwrap();
+        assert!(!migrated.has_account_data().unwrap());
+        assert!(migrated.phone_stickers().unwrap().is_empty());
+        assert!(migrated.unpushed_favorite_stickers().unwrap().is_empty());
+    }
 
     #[test]
     fn a_removed_recent_sticker_stays_hidden_until_it_is_used_again() {

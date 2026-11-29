@@ -113,6 +113,7 @@ pub struct Account {
     pub uploads: Vec<crate::model::Upload>,
     pub stickers: Vec<PathBuf>,
     pub stickers_received: Vec<PathBuf>,
+    pub received_sources: std::collections::HashMap<PathBuf, crate::model::ReceivedSticker>,
     pub stickers_saved: Vec<PathBuf>,
     pub sticker_packs: Vec<StickerPack>,
     pub stickers_pending: bool,
@@ -283,6 +284,7 @@ impl Account {
             uploads: Vec::new(),
             stickers: Vec::new(),
             stickers_received: Vec::new(),
+            received_sources: Default::default(),
             stickers_saved: Vec::new(),
             sticker_packs: Vec::new(),
             stickers_pending: false,
@@ -361,7 +363,11 @@ impl Account {
             AccountSettings::default()
         };
         resolve_wallpaper_path(&dirs, &mut settings);
-        let backend = Backend::spawn(dirs.clone(), waker.clone());
+        let backend = Backend::spawn(
+            dirs.clone(),
+            waker.clone(),
+            legacy.recovery_accounts.contains(&id.0),
+        );
         Ok(Self::new(id, dirs, settings, backend))
     }
 

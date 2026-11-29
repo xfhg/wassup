@@ -44,6 +44,9 @@ pub struct SavedMessage {
     /// beyond the bounded history preview.
     pub send_accepted: bool,
     pub deletion_observed: bool,
+    /// Local receipt time of the first deletion notice by capture sequence,
+    /// across chat aliases and independent of the bounded history preview.
+    pub deletion_received_at: Option<i64>,
     pub source: String,
     /// Legacy transcript locator. No plaintext file is generated automatically.
     pub markdown_path: PathBuf,
@@ -377,11 +380,12 @@ fn hydrate(
     if !visible {
         return Ok(None);
     }
-    let (observed_on_whatsapp,send_accepted,deletion_observed)=connection.query_row(
+    let (observed_on_whatsapp,send_accepted,deletion_observed,deletion_received_at)=connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM events WHERE chat IN (SELECT value FROM json_each(?1)) AND message_id=?2 AND kind='message'),
          EXISTS(SELECT 1 FROM events WHERE chat IN (SELECT value FROM json_each(?1)) AND target_id=?2 AND kind='send_accepted'),
-         EXISTS(SELECT 1 FROM events WHERE chat IN (SELECT value FROM json_each(?1)) AND target_id=?2 AND kind IN ('deleted','revoke_accepted'))",
-        params![json,message], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+         EXISTS(SELECT 1 FROM events WHERE chat IN (SELECT value FROM json_each(?1)) AND target_id=?2 AND kind IN ('deleted','revoke_accepted')),
+         (SELECT observed_at FROM events WHERE chat IN (SELECT value FROM json_each(?1)) AND target_id=?2 AND kind='deleted' ORDER BY sequence LIMIT 1)",
+        params![json,message], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
     )?;
     let attachments=connection.query_row(
         "SELECT m.status,m.path,m.error FROM media_jobs m JOIN events e ON e.sequence=m.event_sequence
@@ -402,6 +406,7 @@ fn hydrate(
         observed_on_whatsapp,
         send_accepted,
         deletion_observed,
+        deletion_received_at,
         source: original.source,
         markdown_path: root.join("chats").join(format!(
             "{}-{}.md",
@@ -646,6 +651,65 @@ mod tests {
         assert!(!page.has_more);
         assert!(page.observations.iter().all(|e| e.text == "Repeated"));
         assert_eq!(page.observations.last().unwrap().sequence, 301);
+    }
+
+    #[test]
+    fn deletion_receipt_uses_first_notice_across_aliases_beyond_history_preview() {
+        let directory = tempfile::tempdir().unwrap();
+        let capture = Capture::open(directory.path(), "one").unwrap();
+        let lid = "123@lid";
+        let mut entries = ["original", "no-notice", "accepted"]
+            .into_iter()
+            .map(|id| (event(id, "message", "Original", None), None))
+            .collect::<Vec<_>>();
+        entries.extend((0..HISTORY_LIMIT).map(|n| {
+            (
+                event(&format!("edit-{n}"), "edited", "Revision", Some("original")),
+                None,
+            )
+        }));
+        let mut unrelated = event("unrelated", "deleted", "", Some("original"));
+        unrelated.chat = "other@g.us".into();
+        entries.push((unrelated, None));
+        let mut first = event("first-notice", "deleted", "", Some("original"));
+        first.chat = lid.into();
+        first.timestamp = 40;
+        entries.push((first, None));
+        let mut later = event("later-notice", "deleted", "", Some("original"));
+        later.timestamp = 30;
+        entries.push((later, None));
+        entries.push((
+            event("accepted-revoke", "revoke_accepted", "", Some("accepted")),
+            None,
+        ));
+        capture.record_entries(&entries).unwrap();
+        let first_received: i64 = capture
+            .inner
+            .connection
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT observed_at FROM events WHERE message_id='first-notice' AND kind='deleted'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(![30, 40].contains(&first_received));
+        let reader = capture
+            .saved_chat_reader(&[CHAT.into(), lid.into()])
+            .unwrap();
+        let original = reader.original("original").unwrap().unwrap();
+        assert!(original.deletion_observed);
+        assert_eq!(original.deletion_received_at, Some(first_received));
+        assert!(original.history_truncated);
+        assert_eq!(original.history.len(), HISTORY_LIMIT);
+        assert!(original.history.iter().all(|item| item.kind == "edited"));
+        let untouched = reader.original("no-notice").unwrap().unwrap();
+        assert!(!untouched.deletion_observed);
+        assert_eq!(untouched.deletion_received_at, None);
+        let accepted = reader.original("accepted").unwrap().unwrap();
+        assert!(accepted.deletion_observed);
+        assert_eq!(accepted.deletion_received_at, None);
     }
 
     #[test]

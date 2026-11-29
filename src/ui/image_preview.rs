@@ -1503,7 +1503,10 @@ pub fn show_sticker(app: &mut App, ctx: &egui::Context) {
                     None => (
                         Icon::Star,
                         "Add to favorites",
-                        Action::SaveSticker(preview.path().to_owned()),
+                        app.sticker_origin.clone().map_or_else(
+                            || Action::SaveSticker(preview.path().to_owned()),
+                            |origin| Action::SaveChatSticker(origin, preview.path().to_owned()),
+                        ),
                     ),
                 };
                 let label = crate::i18n::gettext(app.locale, label);

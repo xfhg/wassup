@@ -181,11 +181,12 @@ pub(super) fn list(
 
 /// Re-resolve every click against the archived protobuf, never UI-supplied ids or text.
 fn response(original: &wa::Message, button: usize, choice: Option<usize>) -> Option<wa::Message> {
-    let base = original.get_base_message();
-    let parsed = parse(base)?;
+    let base = visible_base(original.get_base_message())?;
+    let mut parsed = parse(base)?;
+    let replies = std::mem::take(&mut parsed.replies);
     let Content::Interactive {
         card: Some(card), ..
-    } = classify(base)?
+    } = parsed.finish(base, is_request(base))
     else {
         return None;
     };
@@ -194,7 +195,7 @@ fn response(original: &wa::Message, button: usize, choice: Option<usize>) -> Opt
         (InteractiveAction::Select(options), Some(index)) if index < options.len() => index,
         _ => return None,
     };
-    parsed.replies.get(button)?.get(index).cloned()
+    replies.get(button)?.get(index).cloned()
 }
 
 fn prepare(
@@ -243,7 +244,11 @@ impl Worker {
         };
         let prepared = (|| {
             let row = self.archive.message(&chat, &source_id).ok().flatten()?;
-            let raw = self.archive.raw(&chat, &source_id).ok().flatten()?;
+            let raw = self
+                .archive
+                .quotable_raw(&chat, &source_id)
+                .ok()
+                .flatten()?;
             let original = wa::Message::decode_from_slice(&raw).ok()?;
             let reply = prepare(&row, &original, &jid, button, choice)?;
             Some((row, reply))
@@ -340,6 +345,30 @@ mod tests {
             });
             proto
         }
+    }
+
+    #[test]
+    fn a_wrapped_card_has_one_visible_choice_or_no_reply() {
+        let inner = native_request(
+            "quick_reply",
+            r#"{"display_text":"Decline","id":"decline"}"#,
+        );
+        let expected = response(&inner, 0, None).unwrap();
+        let mut wrapper = wa::message::FutureProofMessage::default();
+        wrapper.message = MessageField::some(inner.clone());
+        let mut original = wa::Message::default();
+        original.bot_invoke_message = MessageField::some(wrapper);
+        assert_eq!(response(&original, 0, None), Some(expected));
+        assert_eq!(
+            super::super::super::classify(&original),
+            super::super::super::classify(&inner)
+        );
+        original.buttons_message = requests().remove(0).0.buttons_message;
+        assert!(response(&original, 0, None).is_none());
+        assert!(matches!(
+            super::super::super::classify(&original),
+            Some(Content::Unsupported { .. })
+        ));
     }
 
     fn requests() -> Vec<(wa::Message, Option<usize>, Option<&'static str>)> {

@@ -5,6 +5,137 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+const MAX_MEMBERS: usize = 128;
+const MAX_ITEM: usize = 8 * 1024 * 1024;
+const MAX_PACK: usize = 64 * 1024 * 1024;
+const MAX_METADATA: usize = 64 * 1024;
+const MAX_FRAMES: usize = 200;
+const TOO_LARGE: &str = "The sticker pack exceeds the import limits";
+
+fn bounded_read(reader: impl Read, limit: usize) -> Result<Vec<u8>, String> {
+    let mut reader = reader.take(limit as u64 + 1);
+    let mut buf = [0; 16 * 1024];
+    let mut bytes = Vec::new();
+    loop {
+        let read = reader.read(&mut buf).map_err(|e| e.to_string())?;
+        if read == 0 {
+            return Ok(bytes);
+        }
+        let needed = bytes.len() + read;
+        if needed > limit {
+            return Err(TOO_LARGE.into());
+        }
+        if bytes.capacity() < needed {
+            let capacity = needed.max(bytes.capacity().saturating_mul(2)).min(limit);
+            bytes
+                .try_reserve_exact(capacity - bytes.len())
+                .map_err(|_| TOO_LARGE)?;
+        }
+        bytes.extend_from_slice(&buf[..read]);
+    }
+}
+
+fn read_member(
+    reader: impl Read,
+    declared: u64,
+    remaining: &mut usize,
+    item_limit: usize,
+) -> Result<Vec<u8>, String> {
+    let limit = (*remaining).min(item_limit);
+    if declared > limit as u64 {
+        return Err(TOO_LARGE.into());
+    }
+    let bytes = bounded_read(reader, limit)?;
+    if bytes.len() as u64 != declared {
+        return Err("Incorrect sticker archive member length".into());
+    }
+    spend(remaining, bytes.len())?;
+    Ok(bytes)
+}
+
+// Locate the last central header and archive offset of one single-disk ZIP32 directory.
+// Count complete central headers, including variable fields, without allocating an index.
+fn pack_directory(bytes: &[u8], end: usize) -> Option<(usize, usize)> {
+    let record = bytes.get(end..end + 22)?;
+    let short = |offset| usize::from(u16::from_le_bytes([record[offset], record[offset + 1]]));
+    if short(20) != bytes.len() - end - 22 || record[4..8] != [0; 4] || short(8) != short(10) {
+        return None;
+    }
+    let members = short(10);
+    if !(1..=MAX_MEMBERS).contains(&members) {
+        return None;
+    }
+    let size = u32::from_le_bytes(record[12..16].try_into().ok()?) as usize;
+    let relative = u32::from_le_bytes(record[16..20].try_into().ok()?) as usize;
+    let start = end.checked_sub(size)?;
+    let offset = start.checked_sub(relative)?;
+    let mut entries = &bytes[start..end];
+    let mut last_header = start;
+    for _ in 0..members {
+        last_header = end - entries.len();
+        let header = entries.get(..46)?;
+        if !header.starts_with(b"PK\x01\x02") {
+            return None;
+        }
+        let mut length = 46;
+        for field in header[28..34].as_chunks::<2>().0 {
+            length += usize::from(u16::from_le_bytes(*field));
+        }
+        entries = entries.get(length..)?;
+    }
+    entries.is_empty().then_some((last_header, offset))
+}
+
+fn pack_zip(mut bytes: Vec<u8>) -> Result<zip::ZipArchive<std::io::Cursor<Vec<u8>>>, String> {
+    if bytes.len() > MAX_PACK {
+        return Err(TOO_LARGE.into());
+    }
+    const MAX_COMMENT: usize = u16::MAX as usize;
+    let tail = bytes.len().saturating_sub(22 + MAX_COMMENT);
+    let mut ends = bytes[tail..].windows(4).enumerate().filter_map(|(i, sig)| {
+        let end = tail + i;
+        if sig != b"PK\x05\x06" {
+            return None;
+        }
+        let (last, offset) = pack_directory(&bytes, end)?;
+        Some((end, last, offset))
+    });
+    let (end, last, offset) = ends
+        .next()
+        .ok_or("Invalid or oversized sticker directory")?;
+    if ends.next().is_some() {
+        return Err("Ambiguous sticker archive directories".into());
+    }
+
+    // zip retries earlier signatures if a member's metadata fails to parse.
+    // Give it an unambiguous search window: the last member's comment and the
+    // archive comment are disposable metadata. Preserve every member byte and offset.
+    const GUARD: u16 = 128;
+    let mut footer: [u8; 22] = bytes[end..end + 22].try_into().unwrap();
+    let old_comment = u16::from_le_bytes([bytes[last + 32], bytes[last + 33]]);
+    let size = u32::from_le_bytes(footer[12..16].try_into().unwrap());
+    let new_size = size - u32::from(old_comment) + u32::from(GUARD);
+    footer[12..16].copy_from_slice(&new_size.to_le_bytes());
+    footer[20..22].copy_from_slice(&u16::MAX.to_le_bytes());
+    bytes[last + 32..last + 34].copy_from_slice(&GUARD.to_le_bytes());
+    bytes.truncate(end - usize::from(old_comment));
+    bytes
+        .try_reserve_exact(usize::from(GUARD) + 22 + MAX_COMMENT)
+        .map_err(|_| TOO_LARGE)?;
+    bytes.resize(bytes.len() + usize::from(GUARD), 0);
+    bytes.extend_from_slice(&footer);
+    bytes.resize(bytes.len() + MAX_COMMENT, 0);
+    let config = zip::read::Config {
+        archive_offset: zip::read::ArchiveOffset::Known(offset as u64),
+    };
+    zip::ZipArchive::with_config(config, std::io::Cursor::new(bytes)).map_err(|e| e.to_string())
+}
+
+fn spend(remaining: &mut usize, bytes: usize) -> Result<(), String> {
+    *remaining = remaining.checked_sub(bytes).ok_or(TOO_LARGE)?;
+    Ok(())
+}
+
 /// Parses a pack id and key from a signal.art URL or parameter string.
 pub fn parse_signal_url(url: &str) -> Result<(String, [u8; 32]), String> {
     let tail = url.rsplit('#').next().unwrap_or(url);
@@ -28,7 +159,7 @@ pub fn parse_signal_url(url: &str) -> Result<(String, [u8; 32]), String> {
 }
 
 fn hex_bytes(hex: &str) -> Option<[u8; 32]> {
-    if hex.len() != 64 {
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let mut bytes = [0u8; 32];
@@ -80,6 +211,9 @@ pub struct ManifestSticker {
 
 /// Reads the pack title and stickers from the small manifest protobuf.
 pub fn parse_manifest(bytes: &[u8]) -> Result<(String, Vec<ManifestSticker>), String> {
+    if bytes.len() > MAX_METADATA {
+        return Err(TOO_LARGE.into());
+    }
     let mut title = String::new();
     let mut ids = Vec::new();
     let mut pos = 0;
@@ -107,6 +241,10 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<(String, Vec<ManifestSticker>), St
                     }
                 }
                 if let Some(id) = id {
+                    if ids.len() >= MAX_MEMBERS || ids.iter().any(|s: &ManifestSticker| s.id == id)
+                    {
+                        return Err("Excess or duplicate sticker IDs".into());
+                    }
                     ids.push(ManifestSticker { id, emoji });
                 }
             }
@@ -210,20 +348,23 @@ fn signal_agent() -> Result<ureq::Agent, String> {
         .root_certs(RootCerts::new_with_certs(&[ca]))
         .build();
     Ok(ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .max_redirects(0)
         .tls_config(tls)
-        .proxy(crate::proxy::ureq_proxy())
+        .proxy(crate::proxy::ureq_proxy("cdn.signal.org")?)
         .build()
         .into())
 }
 
-fn fetch(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
-    agent
+fn fetch(agent: &ureq::Agent, url: &str, limit: usize) -> Result<Vec<u8>, String> {
+    let mut response = agent
         .get(url)
         .call()
-        .map_err(|error| format!("signal.art request failed: {error}"))?
-        .body_mut()
-        .read_to_vec()
-        .map_err(|error| format!("Could not read the signal.art response: {error}"))
+        .map_err(|e| format!("signal.art request failed: {e}"))?;
+    if !response.status().is_success() {
+        return Err("Signal refused the sticker request".into());
+    }
+    bounded_read(response.body_mut().as_reader(), limit)
 }
 
 /// Downloads a signal.art pack into a directory named after its title.
@@ -234,6 +375,7 @@ pub fn import_signal_pack(url: &str, packs: &Path) -> Result<String, String> {
         &fetch(
             &agent,
             &format!("https://cdn.signal.org/stickers/{id}/manifest.proto"),
+            MAX_METADATA + 64,
         )?,
         &key,
     )?;
@@ -241,43 +383,29 @@ pub fn import_signal_pack(url: &str, packs: &Path) -> Result<String, String> {
     if stickers.is_empty() {
         return Err("This pack contains no stickers".to_owned());
     }
-    let ids: Vec<u64> = stickers.iter().map(|sticker| sticker.id).collect();
-    // Download several of the pack's files concurrently.
-    let mut blobs: Vec<Option<Vec<u8>>> = vec![None; ids.len()];
-    let lane = ids.len().div_ceil(6).max(1);
-    std::thread::scope(|scope| {
-        for (chunk, out) in ids.chunks(lane).zip(blobs.chunks_mut(lane)) {
-            let id = &id;
-            let key = &key;
-            let agent = &agent;
-            scope.spawn(move || {
-                for (sticker, slot) in chunk.iter().zip(out) {
-                    if let Ok(payload) = fetch(
-                        agent,
-                        &format!("https://cdn.signal.org/stickers/{id}/full/{sticker}"),
-                    ) && let Ok(bytes) = decrypt_blob(&payload, key)
-                    {
-                        *slot = Some(bytes);
-                    }
-                }
-            });
-        }
-    });
-    // Keep each sticker's emoji in the file, where search and WhatsApp read it.
-    let files: Vec<Vec<u8>> = blobs
-        .into_iter()
-        .zip(&stickers)
-        .filter_map(|(blob, sticker)| {
-            let webp = webp_bytes(blob?)?;
-            let info = crate::sticker_meta::StickerInfo {
-                pack_id: format!("signal.{id}"),
-                pack_name: title.clone(),
-                emojis: sticker.emoji.iter().cloned().collect(),
-                ..Default::default()
-            };
-            Some(crate::sticker_meta::write(&webp, &info).unwrap_or(webp))
-        })
-        .collect();
+    let mut files = Vec::new();
+    let mut decoded = DecodeBudget::pack();
+    let mut download_left = MAX_PACK;
+    let mut output_left = MAX_PACK;
+    for sticker in stickers {
+        let payload = fetch(
+            &agent,
+            &format!("https://cdn.signal.org/stickers/{id}/full/{}", sticker.id),
+            download_left.min(MAX_ITEM + 64),
+        )?;
+        spend(&mut download_left, payload.len())?;
+        let webp = convert_sticker(decrypt_blob(&payload, &key)?, &mut decoded)
+            .ok_or("Invalid or oversized sticker")?;
+        let info = crate::sticker_meta::StickerInfo {
+            pack_id: format!("signal.{id}"),
+            pack_name: title.clone(),
+            emojis: sticker.emoji.into_iter().collect(),
+            ..Default::default()
+        };
+        let file = crate::sticker_meta::write(&webp, &info).unwrap_or(webp);
+        spend(&mut output_left, file.len())?;
+        files.push(file);
+    }
     write_pack(packs, &title, files)
 }
 
@@ -285,22 +413,17 @@ pub fn import_signal_pack(url: &str, packs: &Path) -> Result<String, String> {
 pub fn import_archive(path: &Path, packs: &Path) -> Result<String, String> {
     let file =
         std::fs::File::open(path).map_err(|error| format!("Could not open the file: {error}"))?;
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|error| format!("This file is not a sticker archive: {error}"))?;
+    let encoded = bounded_read(file, MAX_PACK)?;
+    let mut archive = pack_zip(encoded)?;
+    let mut remaining = MAX_PACK;
     let mut title: Option<String> = None;
     let mut pictures: Vec<(String, Vec<u8>)> = Vec::new();
     for index in 0..archive.len() {
-        let Ok(mut entry) = archive.by_index(index) else {
-            continue;
-        };
-        let Ok(name) = entry.name().map(|name| name.to_lowercase()) else {
-            continue;
-        };
-        let mut bytes = Vec::new();
-        if entry.read_to_end(&mut bytes).is_err() {
-            continue;
-        }
+        let entry = archive.by_index(index).map_err(|e| e.to_string())?;
+        let size = entry.size();
+        let name = entry.name().map_err(|e| e.to_string())?.to_lowercase();
         if name.ends_with("title.txt") {
+            let bytes = read_member(entry, size, &mut remaining, MAX_METADATA)?;
             let text = String::from_utf8_lossy(&bytes).trim().to_owned();
             if !text.is_empty() {
                 title = Some(text);
@@ -312,6 +435,7 @@ pub fn import_archive(path: &Path, packs: &Path) -> Result<String, String> {
             .any(|extension| name.ends_with(extension));
         // Exclude the pack thumbnail.
         if picture && !name.contains("tray") {
+            let bytes = read_member(entry, size, &mut remaining, MAX_ITEM)?;
             pictures.push((name, bytes));
         }
     }
@@ -322,10 +446,14 @@ pub fn import_archive(path: &Path, packs: &Path) -> Result<String, String> {
                 .map(|stem| stem.to_string_lossy().into_owned())
         })
         .unwrap_or_default();
-    let files: Vec<Vec<u8>> = pictures
-        .into_iter()
-        .filter_map(|(_, bytes)| webp_bytes(bytes))
-        .collect();
+    let mut files = Vec::new();
+    let mut output_left = MAX_PACK;
+    let mut decoded = DecodeBudget::pack();
+    for (_, bytes) in pictures {
+        let file = convert_sticker(bytes, &mut decoded).ok_or("Invalid or oversized sticker")?;
+        spend(&mut output_left, file.len())?;
+        files.push(file);
+    }
     write_pack(packs, &title, files)
 }
 
@@ -333,29 +461,37 @@ pub fn import_archive(path: &Path, packs: &Path) -> Result<String, String> {
 /// without its tray icon, writing each sticker's emojis into its metadata.
 /// `stickers` names each file with its emojis, as the pack message lists them.
 pub fn extract_whatsapp_pack(
-    zip: &[u8],
+    zip: Vec<u8>,
     stickers: &[(String, Vec<String>)],
     tray: Option<&str>,
     name: &str,
     dir: &Path,
 ) -> Result<Vec<PathBuf>, String> {
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip))
-        .map_err(|error| format!("This is not a sticker pack: {error}"))?;
-    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    if stickers.len() > MAX_MEMBERS {
+        return Err(TOO_LARGE.into());
+    }
+    let mut archive = pack_zip(zip)?;
+    let mut remaining = MAX_PACK;
+    let mut files = Vec::new();
+    let mut decoded_left = MAX_PACK;
+    let mut decoded = DecodeBudget::pack();
     for index in 0..archive.len() {
-        let Ok(mut entry) = archive.by_index(index) else {
-            continue;
-        };
-        let Ok(file) = entry.name().map(|name| name.into_owned()) else {
-            continue;
-        };
+        let entry = archive.by_index(index).map_err(|e| e.to_string())?;
+        let size = entry.size();
+        let file = entry.name().map_err(|e| e.to_string())?.into_owned();
         if Some(file.as_str()) == tray || !file.to_lowercase().ends_with(".webp") {
             continue;
         }
-        let mut bytes = Vec::new();
-        if entry.read_to_end(&mut bytes).is_ok() {
-            files.push((file, bytes));
-        }
+        let bytes = read_member(entry, size, &mut remaining, MAX_ITEM)?;
+        let bytes = convert_sticker(bytes, &mut decoded).ok_or("Invalid or oversized sticker")?;
+        spend(&mut decoded_left, bytes.len())?;
+        files.push((file, bytes));
+    }
+    if stickers
+        .iter()
+        .any(|(name, _)| !files.iter().any(|(file, _)| file == name))
+    {
+        return Err("Sticker archive is incomplete".into());
     }
     // The message's order first; files it does not list follow.
     let rank = |file: &str| {
@@ -368,8 +504,9 @@ pub fn extract_whatsapp_pack(
     if files.is_empty() {
         return Err("No stickers could be read from this pack".to_owned());
     }
-    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    let (stage, content) = stage_pack(dir.parent().ok_or("Invalid pack directory")?)?;
     let mut written = Vec::new();
+    let mut output_left = MAX_PACK;
     for (index, (file, bytes)) in files.into_iter().enumerate() {
         let emojis = stickers
             .iter()
@@ -387,9 +524,13 @@ pub fn extract_whatsapp_pack(
             crate::sticker_meta::write(&bytes, &info).unwrap_or(bytes)
         };
         let path = dir.join(format!("{index:03}.webp"));
-        std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
+        spend(&mut output_left, bytes.len())?;
+        std::fs::write(content.join(format!("{index:03}.webp")), bytes)
+            .map_err(|error| error.to_string())?;
         written.push(path);
     }
+    crate::capture::publish_exclusive(&content, dir).map_err(|e| e.to_string())?;
+    drop(stage);
     Ok(written)
 }
 
@@ -404,20 +545,32 @@ pub fn copy_pack(from: &Path, packs: &Path, name: &str) -> Result<String, String
             path.extension()
                 .is_some_and(|extension| extension == "webp")
         })
+        .take(MAX_MEMBERS + 1)
         .collect();
+    if stickers.len() > MAX_MEMBERS {
+        return Err(TOO_LARGE.into());
+    }
     stickers.sort();
-    let files = stickers
-        .iter()
-        .map(std::fs::read)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())?;
+    let mut files = Vec::new();
+    let mut remaining = MAX_PACK;
+    for path in stickers {
+        let bytes = bounded_read(
+            std::fs::File::open(path).map_err(|e| e.to_string())?,
+            remaining.min(MAX_ITEM),
+        )?;
+        spend(&mut remaining, bytes.len())?;
+        files.push(bytes);
+    }
     write_pack(packs, name, files)
 }
 
 /// A pack's tray icon (a 96-pixel WebP) and thumbnail (a 252-pixel JPEG on
 /// white), both drawn from its first sticker.
 pub fn pack_art(first: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    let picture = image::load_from_memory(first).ok()?.to_rgba8();
+    let picture = crate::animation::image_reader(first)?
+        .decode()
+        .ok()?
+        .to_rgba8();
     let tray = image::imageops::resize(&picture, 96, 96, image::imageops::FilterType::Lanczos3);
     let mut cover = Vec::new();
     image::codecs::webp::WebPEncoder::new_lossless(&mut cover)
@@ -448,27 +601,113 @@ fn write_pack(packs: &Path, title: &str, files: Vec<Vec<u8>>) -> Result<String, 
     if files.is_empty() {
         return Err("No stickers could be read from this pack".to_owned());
     }
-    let dir = unique_pack_dir(packs, title)?;
+    let (_stage, content) = stage_pack(packs)?;
     for (index, bytes) in files.iter().enumerate() {
-        std::fs::write(dir.join(format!("{index:03}.webp")), bytes)
+        std::fs::write(content.join(format!("{index:03}.webp")), bytes)
             .map_err(|error| format!("Could not write the sticker pack: {error}"))?;
     }
+    let dir = claim_pack(packs, title, |target| {
+        crate::capture::publish_exclusive(&content, target)
+    })?;
     Ok(dir
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| title.to_owned()))
+        .ok_or("Invalid pack name")?
+        .to_string_lossy()
+        .into_owned())
+}
+
+fn stage_pack(parent: &Path) -> Result<(tempfile::TempDir, PathBuf), String> {
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let stage = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
+    // The enumerator sees no images or pack manifest at the staging root.
+    let content = stage.path().join("pack");
+    std::fs::create_dir(&content).map_err(|e| e.to_string())?;
+    Ok((stage, content))
 }
 
 /// Converts an image to WebP. Preserves WebP, converts animated APNG/GIF to
 /// animated WebP, and scales other images to 512 pixels per side.
+#[cfg(test)]
 fn webp_bytes(bytes: Vec<u8>) -> Option<Vec<u8>> {
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+    convert_sticker(bytes, &mut DecodeBudget::pack())
+}
+
+struct DecodeBudget {
+    bytes: usize,
+    frames: usize,
+}
+
+impl DecodeBudget {
+    fn pack() -> Self {
+        Self {
+            bytes: MAX_PACK,
+            frames: 512,
+        }
+    }
+    fn spend(&mut self, canvas: usize, frames: usize) -> Option<()> {
+        let bytes = self.bytes.checked_sub(canvas.checked_mul(frames)?)?;
+        self.frames = self.frames.checked_sub(frames)?;
+        self.bytes = bytes;
+        Some(())
+    }
+}
+
+fn convert_sticker(bytes: Vec<u8>, budget: &mut DecodeBudget) -> Option<Vec<u8>> {
+    if bytes.len() > MAX_ITEM {
+        return None;
+    }
+    let (width, height) = crate::animation::image_reader(&bytes)?
+        .into_dimensions()
+        .ok()?;
+    let canvas = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if canvas == 0 || canvas > budget.bytes || budget.frames == 0 {
+        return None;
+    }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        // Walk complete RIFF chunks without allocating a canvas for each one.
+        let mut chunks = bytes.get(12..)?;
+        let mut frames = 0usize;
+        while !chunks.is_empty() {
+            let size = u32::from_le_bytes(chunks.get(4..8)?.try_into().ok()?) as usize;
+            if chunks.get(..4)? == b"ANMF" {
+                frames += 1;
+                if frames > MAX_FRAMES || frames > MAX_PACK / canvas {
+                    return None;
+                }
+            }
+            chunks = chunks.get(8usize.checked_add(size)?.checked_add(size % 2)?..)?;
+        }
+        budget.spend(canvas, frames.max(1))?;
+        if frames == 0 {
+            crate::animation::image_reader(&bytes)?.decode().ok()?;
+        } else {
+            use image::{AnimationDecoder, ImageDecoder};
+            let mut decoder =
+                image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&bytes)).ok()?;
+            decoder.set_limits(crate::animation::image_limits()).ok()?;
+            let mut stream = decoder.into_frames();
+            for _ in 0..frames {
+                stream.next()?.ok()?;
+            }
+        }
         return Some(bytes);
     }
-    if let Some(frames) = animation_frames(&bytes) {
-        return encode_animated(frames);
+    if let Some(frames) = animation_frames(&bytes, canvas, budget).ok()? {
+        if frames.len() > 1 {
+            return encode_animated(frames);
+        }
+        // A single-frame GIF has already been checked and decoded.
+        let (frame, _) = frames.into_iter().next()?;
+        return encode_still(image::DynamicImage::ImageRgba8(frame));
     }
-    let picture = image::load_from_memory(&bytes).ok()?;
+    budget.spend(canvas, 1)?;
+    let picture = crate::animation::image_reader(&bytes)?.decode().ok()?;
+    encode_still(picture)
+}
+
+fn encode_still(picture: image::DynamicImage) -> Option<Vec<u8>> {
     let picture = if picture.width().max(picture.height()) > 512 {
         picture.resize(512, 512, image::imageops::FilterType::Lanczos3)
     } else {
@@ -488,31 +727,45 @@ fn webp_bytes(bytes: Vec<u8>) -> Option<Vec<u8>> {
 }
 
 /// Returns frames and millisecond delays for animated APNG or GIF data.
-fn animation_frames(bytes: &[u8]) -> Option<Vec<(image::RgbaImage, u32)>> {
-    use image::AnimationDecoder;
+type StickerFrames = Vec<(image::RgbaImage, u32)>;
+
+fn animation_frames(
+    bytes: &[u8],
+    canvas: usize,
+    budget: &mut DecodeBudget,
+) -> Result<Option<StickerFrames>, ()> {
+    use image::{AnimationDecoder, ImageDecoder};
     let cursor = std::io::Cursor::new(bytes);
-    let frames = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        let decoder = image::codecs::png::PngDecoder::new(cursor).ok()?;
-        if !decoder.is_apng().ok()? {
-            return None;
+    let mut frames = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        let decoder =
+            image::codecs::png::PngDecoder::with_limits(cursor, crate::animation::image_limits())
+                .map_err(|_| ())?;
+        if !decoder.is_apng().map_err(|_| ())? {
+            return Ok(None);
         }
-        decoder.apng().ok()?.into_frames()
+        decoder.apng().map_err(|_| ())?.into_frames()
     } else if bytes.starts_with(b"GIF8") {
-        image::codecs::gif::GifDecoder::new(cursor)
-            .ok()?
-            .into_frames()
+        let mut decoder = image::codecs::gif::GifDecoder::new(cursor).map_err(|_| ())?;
+        decoder
+            .set_limits(crate::animation::image_limits())
+            .map_err(|_| ())?;
+        decoder.into_frames()
     } else {
-        return None;
+        return Ok(None);
     };
-    let frames: Vec<(image::RgbaImage, u32)> = frames
-        .take(200)
-        .filter_map(|frame| frame.ok())
-        .map(|frame| {
-            let (numerator, denominator) = frame.delay().numer_denom_ms();
-            (frame.into_buffer(), numerator / denominator.max(1))
-        })
-        .collect();
-    (frames.len() > 1).then_some(frames)
+    let mut decoded = Vec::new();
+    let limit = MAX_FRAMES.min(budget.bytes / canvas).min(budget.frames);
+    // Reserve room for a frame before asking the codec to produce it.
+    while decoded.len() < limit {
+        let Some(frame) = frames.next() else {
+            budget.spend(canvas, decoded.len()).ok_or(())?;
+            return Ok(Some(decoded));
+        };
+        let frame = frame.map_err(|_| ())?;
+        let (n, d) = frame.delay().numer_denom_ms();
+        decoded.push((frame.into_buffer(), n / d.max(1)));
+    }
+    Err(())
 }
 
 /// Encodes frames as a lossy animated WebP at sticker size.
@@ -549,13 +802,22 @@ fn encode_animated(frames: Vec<(image::RgbaImage, u32)>) -> Option<Vec<u8>> {
 
 /// Creates a unique pack directory from a sanitized title.
 pub(super) fn unique_pack_dir(root: &Path, title: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    claim_pack(root, title, |path| Ok(std::fs::create_dir(path)?))
+}
+
+fn claim_pack(
+    root: &Path,
+    title: &str,
+    create: impl Fn(&Path) -> anyhow::Result<()>,
+) -> Result<PathBuf, String> {
     let clean: String = title
         .trim()
         .chars()
         .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':'))
         .take(60)
         .collect();
-    let base = if clean.trim().is_empty() {
+    let base = if matches!(clean.trim(), "" | "." | "..") {
         "Stickers".to_owned()
     } else {
         clean.trim().to_owned()
@@ -567,10 +829,15 @@ pub(super) fn unique_pack_dir(root: &Path, title: &str) -> Result<PathBuf, Strin
             format!("{base} {}", attempt + 1)
         };
         let dir = root.join(&name);
-        if !dir.exists() {
-            std::fs::create_dir_all(&dir)
-                .map_err(|error| format!("Could not create the pack folder: {error}"))?;
-            return Ok(dir);
+        match create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e.to_string()),
         }
     }
     Err("Too many sticker packs have this name".to_owned())
@@ -579,6 +846,209 @@ pub(super) fn unique_pack_dir(root: &Path, title: &str) -> Result<PathBuf, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn archive_with(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options: zip::write::FileOptions<'_, '_, ()> = Default::default();
+        for (name, bytes) in entries {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn stored_member_data_can_contain_zip_footer_signatures() {
+        use std::io::Write;
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let stored: zip::write::FileOptions<'_, '_, ()> =
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        writer.start_file("ordinary.bin", stored).unwrap();
+        writer
+            .write_all(b"PK\x06\x07PK\x05\x06arbitrary bytes in a member")
+            .unwrap();
+        writer.start_file("one.webp", stored).unwrap();
+        writer.write_all(&webp_bytes(tiny_png()).unwrap()).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let target = tempfile::tempdir().unwrap();
+        assert_eq!(
+            extract_whatsapp_pack(bytes, &[], None, "fixture", &target.path().join("pack"))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_locator_in_a_file_comment_cannot_supply_a_zip64_member_count() {
+        let mut bytes = archive_with(&[("one", b"x")]);
+        let end = bytes.len() - 22;
+        let mut footer = bytes.split_off(end);
+        let start = u32::from_le_bytes(footer[16..20].try_into().unwrap()) as usize;
+        bytes[start + 32..start + 34].copy_from_slice(&20u16.to_le_bytes());
+        bytes.extend_from_slice(b"PK\x06\x07");
+        bytes.extend_from_slice(&[0; 16]);
+        let size = (bytes.len() - start) as u32;
+        footer[12..16].copy_from_slice(&size.to_le_bytes());
+        bytes.extend_from_slice(&footer);
+        assert_eq!(pack_zip(bytes.clone()).unwrap().len(), 1);
+        let end = bytes.len() - 22;
+        bytes[end + 8..end + 12].fill(0xff);
+        assert!(pack_zip(bytes).is_err());
+    }
+
+    #[test]
+    fn the_declared_count_must_cover_the_entire_central_directory() {
+        let mut bytes = archive_with(&[("first", b"a"), ("second", b"b")]);
+        let end = bytes.len() - 22;
+        bytes[end + 8..end + 10].copy_from_slice(&1u16.to_le_bytes());
+        bytes[end + 10..end + 12].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(
+            zip::ZipArchive::new(std::io::Cursor::new(&bytes))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(pack_zip(bytes).is_err());
+    }
+
+    #[test]
+    fn shared_zip_limits_members_and_requires_every_listed_sticker() {
+        let names: Vec<_> = (0..=MAX_MEMBERS).map(|i| format!("{i}.webp")).collect();
+        let entries: Vec<_> = names
+            .iter()
+            .map(|n| (n.as_str(), b"x".as_slice()))
+            .collect();
+        let many = archive_with(&entries);
+        assert!(pack_zip(many).is_err());
+        let good = webp_bytes(tiny_png()).unwrap();
+        let zip = archive_with(&[("one.webp", &good)]);
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("out");
+        assert!(
+            extract_whatsapp_pack(
+                zip.clone(),
+                &[("missing.webp".into(), vec![])],
+                None,
+                "Pack",
+                &target
+            )
+            .is_err()
+        );
+        assert!(!target.exists());
+        assert_eq!(
+            extract_whatsapp_pack(zip, &[], None, "Pack", &target)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn imported_zip_counts_inflated_bytes_and_never_publishes_a_partial_pack() {
+        let zip = archive_with(&[("file", &[0; 128])]);
+        let mut archive = pack_zip(zip).unwrap();
+        assert!(bounded_read(archive.by_index(0).unwrap(), 127).is_err());
+        let mut small = 127;
+        assert!(read_member(archive.by_index(0).unwrap(), 1, &mut small, 127).is_err());
+        assert_eq!(small, 127);
+        assert_eq!(
+            bounded_read(archive.by_index(0).unwrap(), 128)
+                .unwrap()
+                .len(),
+            128
+        );
+        let mut remaining = 128;
+        spend(&mut remaining, 65).unwrap();
+        assert!(spend(&mut remaining, 64).is_err());
+
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("pack.zip");
+        let packs = root.path().join("packs");
+        std::fs::write(
+            &source,
+            archive_with(&[("good.png", &tiny_png()), ("bad.webp", b"invalid")]),
+        )
+        .unwrap();
+        assert!(import_archive(&source, &packs).is_err());
+        assert!(!packs.exists());
+        let zip = archive_with(&[("good.png", &tiny_png()), ("irrelevant.bin", b"invalid")]);
+        std::fs::write(&source, zip).unwrap();
+        assert_eq!(import_archive(&source, &packs).unwrap(), "pack");
+    }
+
+    #[test]
+    fn forged_zip_size_and_encryption_flag_abort_before_publication() {
+        let good = webp_bytes(tiny_png()).unwrap();
+        let archive = archive_with(&[("first.webp", &good), ("second.webp", &good)]);
+        let local = archive
+            .windows(4)
+            .rposition(|s| s == b"PK\x03\x04")
+            .unwrap();
+        let central = archive
+            .windows(4)
+            .rposition(|s| s == b"PK\x01\x02")
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("pack");
+        for encrypted in [false, true] {
+            let mut forged = archive.clone();
+            if encrypted {
+                forged[local + 6] |= 1;
+                forged[central + 8] |= 1;
+            } else {
+                forged[local + 22..local + 26].copy_from_slice(&1u32.to_le_bytes());
+                forged[central + 24..central + 28].copy_from_slice(&1u32.to_le_bytes());
+            }
+            assert!(extract_whatsapp_pack(forged, &[], None, "fixture", &target).is_err());
+            assert!(!target.exists());
+        }
+        assert_eq!(
+            extract_whatsapp_pack(archive, &[], None, "fixture", &target)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn oversized_sticker_canvas_and_unbounded_manifest_are_refused() {
+        use image::ImageEncoder;
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&vec![0u8; 4097], 4097, 1, image::ExtendedColorType::L8)
+            .unwrap();
+        assert!(webp_bytes(png).is_none());
+        let picture = tiny_png();
+        let (w, h) = crate::animation::image_reader(&picture)
+            .unwrap()
+            .into_dimensions()
+            .unwrap();
+        let mut memory = DecodeBudget {
+            bytes: (w * h * 4) as usize,
+            frames: 2,
+        };
+        assert!(convert_sticker(picture.clone(), &mut memory).is_some());
+        assert!(convert_sticker(picture.clone(), &mut memory).is_none());
+        let mut frames = DecodeBudget {
+            bytes: MAX_PACK,
+            frames: 1,
+        };
+        assert!(convert_sticker(picture.clone(), &mut frames).is_some());
+        assert!(convert_sticker(picture, &mut frames).is_none());
+        let mut manifest = Vec::new();
+        for id in 0..=MAX_MEMBERS {
+            manifest.extend([0x22, 3, 0x08, (id as u8 & 127) | 128, (id >> 7) as u8]);
+        }
+        assert!(parse_manifest(&manifest).is_err());
+    }
+
+    #[test]
+    fn malformed_multibyte_signal_key_is_rejected() {
+        assert!(hex_bytes(&format!("aé{}", "a".repeat(61))).is_none());
+        assert!(hex_bytes(&"af".repeat(32)).is_some());
+    }
 
     #[test]
     fn a_signal_link_gives_up_its_id_and_key() {
@@ -769,7 +1239,7 @@ mod tests {
         let root = tempfile::tempdir().expect("temp");
         let dir = root.path().join("shared").join("pack1");
         let files = extract_whatsapp_pack(
-            &zip.zip_bytes,
+            zip.zip_bytes,
             &listed,
             Some(&zip.tray_icon_file_name),
             "Frogs",

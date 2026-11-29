@@ -34,3 +34,17 @@ fn the_bundle_carries_the_agent_that_starts_in_the_tray() {
         fastframe_autostart::macos_agent_plist_name(id)
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn signing_selection_rejects_missing_ambiguous_and_ad_hoc_identities() {
+    let output = std::process::Command::new("python3")
+        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/macos_signing.py"))
+        .output()
+        .expect("Python 3 is required for macOS packaging");
+    assert!(
+        output.status.success(),
+        "synthetic signing selection checks failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

@@ -3,8 +3,8 @@
 #
 #   packaging/macos/bundle.sh <binary> <output.app> <version>
 #
-# Set CODESIGN_IDENTITY to use a Developer ID. Otherwise, use the ad-hoc
-# signature required on arm64.
+# Set CODESIGN_IDENTITY to an exact valid name or full fingerprint. Otherwise,
+# select the sole valid Apple Development identity. Never use ad-hoc signing.
 #
 # Preserve the supplied size-specific artwork in wassup.icns.
 # Info.plist and icon provenance (ICON.md) are next to this script.
@@ -15,6 +15,7 @@ app="$2"
 version="$3"
 numeric_version="${version%%-*}"
 here="$(cd "$(dirname "$0")" && pwd)"
+signing_identity="$(python3 "$here/signing_identity.py")"
 
 if [[ "$(basename "$app")" != "Wassup.app" || -L "$app" ]]; then
     echo "Output must be a real Wassup.app directory, not a link." >&2
@@ -48,14 +49,10 @@ sounds="$here/../../assets/sounds"
 cp "$sounds/receive.wav" "$app/Contents/Resources/zapfast-receive.wav"
 cp "$sounds/alert.wav" "$app/Contents/Resources/zapfast-alert.wav"
 
-# Attach microphone and camera entitlements for both ad-hoc and Developer ID
-# signatures. The private build uses ad-hoc signing by default.
-if [ -n "${CODESIGN_IDENTITY:-}" ]; then
-    codesign --force --timestamp --options runtime \
-        --entitlements "$here/entitlements.plist" --sign "$CODESIGN_IDENTITY" "$app"
-else
-    codesign --force --entitlements "$here/entitlements.plist" --sign - "$app"
-fi
+# A persistent signing requirement lets Keychain retain this app's access grant.
+# Private local builds do not need an online notarization timestamp.
+codesign --force --timestamp=none --options runtime \
+    --entitlements "$here/entitlements.plist" --sign "$signing_identity" "$app"
 codesign --verify --strict "$app"
 
 echo "$app"

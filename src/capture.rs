@@ -4,6 +4,7 @@
 //! acknowledgement. Readable copies are created only by an explicit export.
 
 mod export;
+pub(crate) use export::publish_exclusive;
 pub mod media;
 mod media_store;
 mod storage;
@@ -175,10 +176,11 @@ impl Capture {
                 key,
             }),
         });
-        capture.refresh_status()?;
         // Fail closed until every pre-existing attachment has been encrypted.
         // The journal migration is independently durable and can be resumed.
         media::migrate_existing(&capture)?;
+        media::verify_legacy_outgoing(&capture)?;
+        capture.refresh_status()?;
         capture.retire_legacy_markdown()?;
         if let Some(root) = capture.root().parent().and_then(Path::parent) {
             write_archive_readme(root)?;
@@ -235,8 +237,9 @@ impl Capture {
             .content
             .media()
             .and_then(|m| m.path.as_deref())
-            .map(|path| media::copy_outgoing(self, path))
-            .transpose();
+            .map_or(Ok(None), |path| {
+                media::copy_verified_outgoing(self, path, &message)
+            });
         let saved = match saved {
             Ok(saved) => saved,
             Err(error) => {

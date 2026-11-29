@@ -572,6 +572,8 @@ pub struct App {
     /// The verifier authenticated for this window session, never the code.
     chat_lock_session: Option<String>,
     pub chat_lock_entry: String,
+    pub folder_code_current: String,
+    pub folder_code_new: String,
     pub chat_lock_confirm: String,
     pub chat_lock_error: bool,
     pub new_chat_search: String,
@@ -640,6 +642,7 @@ pub struct App {
     pub emoji_jump: Option<&'static str>,
     /// Attachments pending in the composer.
     pub pending: Vec<Staged>,
+    clipboard_jobs: Vec<ClipboardJob>,
     /// Whether the single staged photo will be sent as view-once media.
     pub(crate) pending_view_once: bool,
     /// The next identity to give a staged attachment.
@@ -741,6 +744,9 @@ pub struct App {
     pub sticker_preview: Option<(StickerPack, String)>,
     /// Whether the viewed pack is still downloading.
     pub sticker_preview_pending: bool,
+    pack_request: u64,
+    pub(crate) pack_scope: Option<crate::model::StickerPackRequest>,
+    pub(crate) sticker_origin: Option<crate::model::StickerMessage>,
     /// A pack just created here, selected once the backend lists it.
     sticker_pack_created: Option<String>,
     /// The wheel step, and on Linux the touchpad's scale, glide and axis
@@ -761,6 +767,8 @@ pub struct App {
     pub forward_recipients: Vec<ChatId>,
     /// Whether the forwarding dialog shows its recipients for confirmation.
     pub forward_reviewing: bool,
+    forward_session: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    forward_grant: Option<crate::backend::ForwardGrant>,
     /// How many recipients the forwarding dialog's messages may have.
     pub forward_limit: usize,
     /// The group name being typed in the group info dialog.
@@ -1076,10 +1084,25 @@ pub enum Pending {
 /// in when the work started.
 pub type AttachmentId = u64;
 
+struct ClipboardJob {
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    account: AccountId,
+    chat: ChatId,
+    result: std::sync::mpsc::Receiver<std::io::Result<Vec<crate::backend::ClipboardFile>>>,
+}
+
+impl Drop for ClipboardJob {
+    fn drop(&mut self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// One attachment in the strip, with the identity it keeps while it is staged.
 pub struct Staged {
     pub id: AttachmentId,
     pub item: Pending,
+    snapshot: Option<crate::backend::ClipboardFile>,
     /// Bounded pixels retained so a replacement window can upload them again.
     pub preview: Option<std::sync::Arc<egui::ColorImage>>,
 }
@@ -1116,6 +1139,7 @@ impl App {
         Staged {
             id,
             item,
+            snapshot: None,
             preview: None,
         }
     }
@@ -1622,6 +1646,8 @@ impl App {
             locked_folder: false,
             chat_lock_session: None,
             chat_lock_entry: String::new(),
+            folder_code_current: String::new(),
+            folder_code_new: String::new(),
             chat_lock_confirm: String::new(),
             chat_lock_error: false,
             new_chat_search: String::new(),
@@ -1657,6 +1683,7 @@ impl App {
             open_selection_delete_menu: false,
             emoji_jump: None,
             pending: Vec::new(),
+            clipboard_jobs: Vec::new(),
             pending_view_once: false,
             next_pending_id: 0,
             composer_tools_open: false,
@@ -1693,6 +1720,9 @@ impl App {
             sticker_pack_created: None,
             sticker_preview: None,
             sticker_preview_pending: false,
+            pack_request: 0,
+            pack_scope: None,
+            sticker_origin: None,
             sticker_draft: None,
             picture_edit: None,
             picture_inspecting: None,
@@ -1708,6 +1738,8 @@ impl App {
             forward_search: String::new(),
             forward_recipients: Vec::new(),
             forward_reviewing: false,
+            forward_session: Default::default(),
+            forward_grant: None,
             forward_limit: crate::model::FORWARD_LIMIT,
             group_name_edit: None,
             group_description_edit: None,
@@ -1813,6 +1845,9 @@ impl App {
         app.settings.voice_speed = app.player.set_speed(app.settings.voice_speed);
         // The chip comes back with its account; a label is the window's.
         app.label_filter = app.remembered_label();
+        if !app.settings.recovery_accounts.is_empty() {
+            app.app_lock.forgetting = crate::app_lock::Forgetting::Unlinking;
+        }
         app
     }
 
@@ -1878,6 +1913,11 @@ impl App {
 
     /// Parks the current account's text, mentions and attachments before switching accounts.
     fn park_composer(&mut self) {
+        self.clipboard_jobs.clear();
+        self.pending.retain(|item| item.snapshot.is_none());
+        for draft in self.attachment_drafts.values_mut() {
+            draft.pending.retain(|item| item.snapshot.is_none());
+        }
         if let Some(previous) = self.open_chat.clone() {
             self.save_attachment_draft(&previous);
             let draft = std::mem::take(&mut self.composer);
@@ -1987,6 +2027,16 @@ impl App {
 
     /// Drops App-owned pointers into the previous account's chats and media.
     fn clear_account_ui(&mut self) {
+        self.forward_session
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.forward_grant = None;
+        self.clipboard_jobs.clear();
+        self.close_pack_view();
+        self.sticker_origin = None;
+        self.sticker_preview = None;
+        self.sticker_view = None;
+        self.folder_code_current.clear();
+        self.folder_code_new.clear();
         self.invalidate_composer_undo();
         self.gif_request = self.gif_request.wrapping_add(1);
         self.gif_query.clear();
@@ -2606,6 +2656,7 @@ impl App {
             std::sync::Arc::clone(&self.notification_opens),
             move || waker.wake(),
             limited,
+            self.settings.app_lock_hash.as_ref().map(|_| self.locale),
         );
         self.wants_attention = true;
     }
@@ -2641,6 +2692,7 @@ impl App {
             std::sync::Arc::clone(&self.notification_opens),
             move || waker.wake(),
             limited,
+            self.settings.app_lock_hash.as_ref().map(|_| self.locale),
         );
     }
 
@@ -3882,6 +3934,16 @@ impl App {
                 chats,
                 state,
             } => {
+                if self.call_account.as_ref() == Some(&self.account().id)
+                    && let Some(call) = &mut self.call
+                    && call.chat == from
+                {
+                    call.chat = to.clone();
+                }
+                self.starred.retain(|entry| entry.message.chat != from);
+                if self.show_starred {
+                    self.reload_lists();
+                }
                 self.remap_deleted_identity(&from, &to);
                 if !self.events_hidden
                     && let Some(Dialog::ConfirmBlock { chat, .. }) = &mut self.dialog
@@ -3934,10 +3996,23 @@ impl App {
             Event::PhoneOnlyCall(update) => self.handle_phone_only_call(*update),
             Event::CallDevices(devices) => self.call_devices = *devices,
             Event::CallVideo {
-                local,
-                remote,
-                from,
-            } => self.handle_call_video(local, remote, from),
+                generation,
+                pictures,
+            } => {
+                let pictures =
+                    std::mem::take(&mut *pictures.lock().unwrap_or_else(|e| e.into_inner()));
+                if self
+                    .call
+                    .as_ref()
+                    .is_some_and(|call| call.generation == generation)
+                {
+                    self.handle_call_video(pictures.local, pictures.remote, None);
+                    for (member, image) in pictures.members {
+                        self.handle_call_video(None, Some(image), Some(member));
+                    }
+                }
+            }
+
             Event::CallLog(entries) => {
                 self.call_log = entries;
                 self.call_log_loaded = true;
@@ -3998,7 +4073,13 @@ impl App {
                     self.backend.send(Command::LoadStarred);
                 }
             }
-            Event::StarredList(list) => self.starred = list,
+            Event::StarredList(mut list) => {
+                list.retain(|entry| {
+                    self.chat(&entry.message.chat)
+                        .is_some_and(|chat| !chat.locked)
+                });
+                self.starred = list;
+            }
             Event::Pins { chat, items } => {
                 // A pin carries the message's own words, so a locked chat
                 // keeps them off the window until its folder is open, the
@@ -4040,6 +4121,8 @@ impl App {
                     }
                 }
                 self.chats = chats;
+                self.reconcile_sticker_sources(live);
+                self.revoke_private_views();
                 if self.show_backroom
                     && self
                         .open_chat
@@ -4088,6 +4171,7 @@ impl App {
             }
             Event::ChatUpdated(chat) => {
                 self.handle_chat_updated(*chat, live);
+                self.reconcile_sticker_sources(live);
                 if live {
                     self.info_members = None;
                     // A chat unlocked alone opens the way for its waiting panel.
@@ -4537,7 +4621,9 @@ impl App {
                 self.stickers_saved = favorites;
                 self.sticker_packs = packs;
                 self.stickers = recent;
-                self.stickers_received = received;
+                self.stickers_received = received.iter().map(|s| s.path.clone()).collect();
+                self.received_sources = received.into_iter().map(|s| (s.path.clone(), s)).collect();
+                self.reconcile_sticker_sources(live);
                 self.stickers_pending = false;
                 self.sticker_import_pending = false;
                 // The picker belongs to the account on screen.
@@ -5046,7 +5132,10 @@ impl App {
                     }
                 }
             }
-            Event::StickerPackPreview(result) => {
+            Event::StickerPackPreview(scope, result) => {
+                if !live || !self.pack_visible(&scope) {
+                    return;
+                }
                 self.sticker_preview_pending = false;
                 match result {
                     Ok(preview) => self.sticker_preview = Some(preview),
@@ -5320,8 +5409,20 @@ impl App {
             }
             LinkStatus::LoggedOut => {
                 if live {
-                    self.invalidate_composer_undo();
+                    self.clear_account_ui();
+                    self.sticker_draft = None;
+                    self.forward_search.clear();
+                    self.label_name.clear();
+                    self.prefilled = None;
+                    self.composer_preview = None;
                 }
+                self.contact_edit = None;
+                self.new_group = None;
+                self.new_contact_name.clear();
+                self.new_contact_last.clear();
+                self.new_contact_phone.clear();
+                self.location_draft.clear();
+                self.sticker_link.clear();
                 // Account-scoped lookup results are discarded by the worker.
                 // End their UI requests too, so a later account can retry.
                 self.new_contact_request = None;
@@ -5383,6 +5484,7 @@ impl App {
                 self.draft_mentions.clear();
                 self.attachment_drafts.clear();
                 if live {
+                    self.clipboard_jobs.clear();
                     self.pending.clear();
                     self.pending_view_once = false;
                     self.reply_to = None;
@@ -5399,7 +5501,21 @@ impl App {
                 self.link = status;
                 // The password guarded chats that are gone now; a forgotten
                 // one is recovered exactly this way, once no number remains.
-                if !self.any_linked() {
+                if self.settings.recovery_accounts.contains(&account.0) {
+                    self.settings
+                        .recovery_accounts
+                        .retain(|id| id != account.as_str());
+                    if self.settings.recovery_accounts.is_empty() {
+                        self.forget_app_lock();
+                    } else {
+                        self.save_settings();
+                    }
+                } else if self.settings.recovery_accounts.is_empty()
+                    && self
+                        .accounts
+                        .iter()
+                        .all(|slot| matches!(slot.link, LinkStatus::LoggedOut))
+                {
                     self.forget_app_lock();
                 }
                 self.toast_error("This device was unlinked from your phone");
@@ -5464,8 +5580,52 @@ impl App {
         // The starred query hides locked chats. Drop the row now, before the
         // reload comes back, so the open panel does not keep painting it.
         if newly_locked {
+            self.revoke_private_views();
             self.starred.retain(|entry| entry.message.chat != locked_id);
             self.reload_lists();
+        }
+    }
+
+    fn can_read_forward_source(&self, chat: &str) -> bool {
+        self.chat(chat).is_some_and(|row| {
+            !row.locked
+                || self.locked_folder_open()
+                    && self
+                        .forward_grant
+                        .as_ref()
+                        .is_some_and(|grant| grant.permits(chat))
+        })
+    }
+
+    fn revoke_private_views(&mut self) {
+        if !self.events_hidden || self.call_account.as_ref() == Some(&self.account().id) {
+            self.hide_private_call();
+        }
+        if self.events_hidden {
+            return;
+        }
+        if let Some(Dialog::Forward { chat, .. }) = &self.dialog
+            && !self.can_read_forward_source(chat)
+        {
+            self.dialog = None;
+            self.forward_grant = None;
+            self.forward_recipients.clear();
+            self.forward_reviewing = false;
+        }
+        let inaccessible = |chat: &str| {
+            self.chat(chat)
+                .is_none_or(|row| row.locked && !self.locked_folder_open())
+        };
+        if self.voice_clip_chat.as_deref().is_some_and(inaccessible)
+            || self
+                .voice_wanted
+                .as_ref()
+                .is_some_and(|(chat, _, _)| inaccessible(chat))
+        {
+            self.player.stop();
+            self.voice_chat = None;
+            self.voice_clip_chat = None;
+            self.voice_wanted = None;
         }
     }
 
@@ -5491,6 +5651,11 @@ impl App {
     }
 
     fn close_locked_folder(&mut self) {
+        self.forward_session
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.forward_grant = None;
+        self.folder_code_current.clear();
+        self.folder_code_new.clear();
         self.locked_folder = false;
         self.chat_lock_session = None;
         self.clear_chat_lock_entry();
@@ -5500,8 +5665,9 @@ impl App {
         {
             self.hide_locked_chat(&id);
         }
+        self.reconcile_sticker_sources(true);
         // A live call in a locked chat goes back behind the bar.
-        self.hide_private_call();
+        self.revoke_private_views();
         self.drop_locked_panel();
     }
 
@@ -6679,6 +6845,7 @@ impl App {
             .clone()
             .filter(|chat| {
                 self.editing.is_none()
+                    && !self.is_untouched_prefill(chat, &self.composer)
                     && !self.link_previews_disabled
                     && self.chat(chat).is_some_and(Chat::can_send)
             })
@@ -6721,7 +6888,11 @@ impl App {
     /// The composer's preview while it belongs to `text` in `chat` of the
     /// account on screen, and previews may be shown.
     fn preview_for(&self, chat: &str, text: &str) -> Option<&ComposerPreview> {
-        if self.link_previews_disabled || self.editing.is_some() || !self.pending.is_empty() {
+        if self.is_untouched_prefill(chat, text)
+            || self.link_previews_disabled
+            || self.editing.is_some()
+            || !self.pending.is_empty()
+        {
             return None;
         }
         let url = composer_link(text)?;
@@ -7011,6 +7182,7 @@ impl App {
     /// except a private reply: its quote comes from a group and cannot be
     /// picked again in this chat.
     fn save_attachment_draft(&mut self, chat: &str) {
+        self.clipboard_jobs.clear();
         let private = self
             .reply_to
             .as_ref()
@@ -7126,6 +7298,7 @@ impl App {
             Files {
                 documents: bool,
                 paths: Vec<PathBuf>,
+                snapshots: Vec<crate::backend::ClipboardFile>,
             },
         }
         let mut sends: Vec<Send> = Vec::new();
@@ -7151,10 +7324,15 @@ impl App {
                 Some(Send::Files {
                     documents: kind,
                     paths,
-                }) if *kind == documents => paths.push(path),
+                    snapshots,
+                }) if *kind == documents => {
+                    paths.push(path);
+                    snapshots.extend(staged.snapshot);
+                }
                 _ => sends.push(Send::Files {
                     documents,
                     paths: vec![path],
+                    snapshots: staged.snapshot.into_iter().collect(),
                 }),
             }
         }
@@ -7178,7 +7356,12 @@ impl App {
                     mentions,
                     quoting,
                 },
-                Send::Files { documents, paths } => Command::SendFiles {
+                Send::Files {
+                    documents,
+                    paths,
+                    snapshots,
+                } => Command::SendFiles {
+                    snapshots,
                     chat,
                     paths,
                     documents,
@@ -7209,6 +7392,7 @@ impl App {
             if paths.len() == 1 { "" } else { "s" }
         ));
         self.backend.send(Command::SendFiles {
+            snapshots: Vec::new(),
             chat,
             paths,
             documents: false,
@@ -7387,7 +7571,10 @@ impl App {
 
     /// A lock cancels exports for every account, including those off screen.
     fn sync_chat_export_permission(&mut self) {
-        let allowed = !self.app_lock.is_locked();
+        self.set_chat_export_permission(!self.app_lock.is_locked());
+    }
+
+    fn set_chat_export_permission(&mut self, allowed: bool) {
         for account in &mut self.accounts {
             if account.chat_export_allowed_sent != Some(allowed) {
                 account.backend.send(Command::SetChatExportAllowed(allowed));
@@ -7616,6 +7803,110 @@ impl App {
         self.record_location();
     }
 
+    fn sticker_message_visible(&self, origin: &crate::model::StickerMessage) -> bool {
+        origin.account == self.account().id
+            && !self.app_lock.is_locked()
+            && self
+                .chat(&origin.chat)
+                .is_some_and(|chat| !chat.locked || self.locked_folder_open())
+    }
+
+    fn folder_grant(&mut self, chat: &str) -> Option<crate::backend::ForwardGrant> {
+        if !self.locked_folder_open() || !self.chat(chat).is_some_and(|row| row.locked) {
+            return None;
+        }
+        if !self
+            .forward_session
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.forward_session = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        }
+        Some(crate::backend::ForwardGrant {
+            chat: chat.to_owned(),
+            open: self.forward_session.clone(),
+        })
+    }
+
+    fn pack_visible(&self, scope: &crate::model::StickerPackRequest) -> bool {
+        self.pack_scope.as_ref() == Some(scope)
+            && !self.app_lock.is_locked()
+            && self.account().id == scope.account
+            && self.dialog == Some(Dialog::StickerPack)
+            && self.open_chat.as_ref() == Some(&scope.chat)
+            && self
+                .chat(&scope.chat)
+                .is_some_and(|chat| !chat.locked || self.locked_folder_open())
+    }
+
+    fn close_pack_view(&mut self) {
+        if let Some(scope) = self.pack_scope.take() {
+            if let Some(account) = self
+                .accounts
+                .iter()
+                .find(|account| account.id == scope.account)
+            {
+                account.backend.send(Command::CloseStickerPack(scope));
+            }
+            self.sticker_preview = None;
+            self.sticker_preview_pending = false;
+            if self.dialog == Some(Dialog::StickerPack) {
+                self.dialog = None;
+            }
+        }
+    }
+
+    fn reconcile_sticker_sources(&mut self, live: bool) {
+        if live
+            && self
+                .pack_scope
+                .as_ref()
+                .is_some_and(|s| !self.pack_visible(s))
+        {
+            self.close_pack_view();
+        }
+        let account = self.account_mut();
+        let chats = &account.chats;
+        account.received_sources.retain(|_, source| {
+            source.account == account.id
+                && chats
+                    .iter()
+                    .any(|chat| chat.id == source.chat && !chat.locked)
+        });
+        account
+            .stickers_received
+            .retain(|path| account.received_sources.contains_key(path));
+        if live
+            && self
+                .sticker_origin
+                .as_ref()
+                .is_some_and(|origin| !self.sticker_message_visible(origin))
+        {
+            self.sticker_view = None;
+            self.sticker_origin = None;
+        }
+    }
+
+    pub(crate) fn picker_sticker_action(
+        &mut self,
+        path: PathBuf,
+        usage: crate::model::ReceivedStickerUse,
+    ) {
+        use crate::model::ReceivedStickerUse;
+        let action = match self.received_sources.get(&path) {
+            Some(source) => Action::UseReceivedSticker(source.clone(), usage),
+            None => match usage {
+                ReceivedStickerUse::Send => Action::SendSticker(path),
+                ReceivedStickerUse::Favorite => Action::SaveSticker(path),
+                ReceivedStickerUse::Pack { pack, member } => Action::SetStickerPack {
+                    pack,
+                    sticker: path,
+                    member,
+                },
+            },
+        };
+        self.actions.push(action);
+    }
+
     /// Applies one model action after drawing the views, respecting the app lock and account state.
     fn apply(&mut self, action: Action, ctx: &egui::Context) {
         if self.app_lock.is_locked() && !allowed_while_locked(&action) {
@@ -7668,11 +7959,13 @@ impl App {
                 Some((chat.as_str(), quoting.as_ref()))
             }
             Action::SendPending { chat, .. } => Some((chat.as_str(), self.reply_to.as_ref())),
-            Action::SendGif(_) | Action::SendSticker(_) | Action::MakeSticker { send: true } => {
-                self.open_chat
-                    .as_deref()
-                    .map(|chat| (chat, self.reply_to.as_ref()))
-            }
+            Action::SendGif(_)
+            | Action::SendSticker(_)
+            | Action::UseReceivedSticker(_, crate::model::ReceivedStickerUse::Send)
+            | Action::MakeSticker { send: true } => self
+                .open_chat
+                .as_deref()
+                .map(|chat| (chat, self.reply_to.as_ref())),
             _ => None,
         };
         if let Some((chat, Some(target))) = reply_send
@@ -7709,6 +8002,7 @@ impl App {
             }
             Action::SendGif(_)
             | Action::SendSticker(_)
+            | Action::UseReceivedSticker(_, crate::model::ReceivedStickerUse::Send)
             | Action::StartRecording
             | Action::MakeSticker { send: true } => self.open_chat.as_deref(),
             _ => None,
@@ -7774,6 +8068,8 @@ impl App {
                 }
                 // Typed passwords do not wait in a form nobody sees.
                 if page != Page::Settings && !self.app_lock.checking() {
+                    self.folder_code_current.clear();
+                    self.folder_code_new.clear();
                     self.app_lock.form = None;
                 }
                 if matches!(self.dialog, Some(Dialog::NewContact)) {
@@ -7840,7 +8136,7 @@ impl App {
             }
             // Applied by `apply_call_action` before anything else.
             Action::StartCall(_)
-            | Action::AnswerCall
+            | Action::AnswerCall { .. }
             | Action::DeclineCall
             | Action::HangupCall
             | Action::StartVideoCall(_)
@@ -8270,7 +8566,14 @@ impl App {
                 self.viewer_media_state.clear();
                 self.refocus_composer(ctx);
             }
+            Action::PreviewChatSticker(origin, path) => {
+                if self.sticker_message_visible(&origin) {
+                    self.apply(Action::PreviewSticker(path), ctx);
+                    self.sticker_origin = Some(origin);
+                }
+            }
             Action::PreviewSticker(path) => {
+                self.sticker_origin = None;
                 if path.is_file() {
                     self.sticker_view = Some(crate::image_preview::StickerPreview::new(path));
                     self.dialog = None;
@@ -8291,6 +8594,7 @@ impl App {
                 }
             }
             Action::CloseStickerPreview => {
+                self.sticker_origin = None;
                 self.sticker_view = None;
                 self.refocus_composer(ctx);
             }
@@ -8443,10 +8747,21 @@ impl App {
                     self.toast_error("The folder is unavailable");
                 }
             }
+            Action::ConfirmJoinCall(url) => {
+                if self.dialog.as_ref() == Some(&Dialog::JoinCallLink(url.clone()))
+                    && crate::calls::group_calls_enabled()
+                    && let Some((token, video)) = crate::safety::call_link(&url)
+                {
+                    self.dialog = None;
+                    self.join_call_link(token, video);
+                }
+            }
             Action::OpenUrl(url) => {
-                if let Some((token, video)) = crate::safety::call_link(&url) {
+                if crate::safety::call_link(&url).is_some() {
                     if crate::calls::group_calls_enabled() {
-                        self.join_call_link(token, video);
+                        if !self.call_live() {
+                            self.dialog = Some(Dialog::JoinCallLink(url));
+                        }
                     } else {
                         self.toast(crate::i18n::gettext(
                             self.locale,
@@ -8597,6 +8912,10 @@ impl App {
                 let Some(Dialog::Forward { chat, messages }) = self.dialog.clone() else {
                     return;
                 };
+                if !self.can_read_forward_source(&chat) {
+                    self.revoke_private_views();
+                    return;
+                }
                 // One recipient goes at once; several only from their
                 // confirmation.
                 let confirmed = match self.forward_recipients.len() {
@@ -8631,7 +8950,9 @@ impl App {
                     return;
                 }
                 let to_chats = std::mem::take(&mut self.forward_recipients);
+                let folder = self.forward_grant.take();
                 self.backend.send(Command::Forward {
+                    folder,
                     from_chat: chat,
                     messages,
                     to_chats,
@@ -8952,6 +9273,7 @@ impl App {
                     self.draft_mentions.remove(&chat);
                     self.store_draft(&chat, "");
                 }
+                self.clipboard_jobs.clear();
                 self.pending.clear();
                 self.pending_view_once = false;
                 self.forget_unstaged_pictures();
@@ -8984,6 +9306,10 @@ impl App {
                 }
             }
             Action::ToggleVoice => {
+                self.revoke_private_views();
+                if self.voice_clip_chat.is_none() {
+                    return;
+                }
                 if let Err(error) = self.player.toggle_current() {
                     self.toast_error(error);
                 }
@@ -9037,9 +9363,15 @@ impl App {
                 self.backend.send(Command::SetMuted(chat, until));
             }
             Action::SetLocked(chat, locked) => {
+                if !locked && !self.locked_folder_open() {
+                    return;
+                }
                 if let Some(known) = self.chat_mut(&chat) {
                     known.locked = locked;
                 }
+                self.revoke_private_views();
+                self.reconcile_sticker_sources(true);
+                self.revoke_private_views();
                 // Locking the open chat closes it, as the phone does.
                 if locked && self.open_chat.as_deref() == Some(chat.as_str()) {
                     self.hide_locked_chat(&chat);
@@ -9195,8 +9527,56 @@ impl App {
                 self.mention_start = None;
             }
             Action::CloseMentions => self.mention_start = None,
+            Action::UseReceivedSticker(source, usage) => {
+                use crate::model::ReceivedStickerUse;
+                if self.received_sources.get(&source.path) != Some(&source)
+                    || source.account != self.account().id
+                    || self.chat(&source.chat).is_none_or(|c| c.locked)
+                {
+                    return;
+                }
+                let path = source.path.clone();
+                match usage {
+                    ReceivedStickerUse::Send => {
+                        if let Some(chat) = self.open_chat.clone() {
+                            let quoting = self.reply_to.take();
+                            self.backend.send(Command::SendSticker {
+                                source: Some(source),
+                                chat,
+                                path,
+                                quoting,
+                            });
+                            self.follow_outgoing();
+                            self.refocus_composer(ctx);
+                        }
+                    }
+                    ReceivedStickerUse::Favorite => self.backend.send(Command::SaveSticker {
+                        source: Some(source),
+                        path,
+                    }),
+                    ReceivedStickerUse::Pack { pack, member } => {
+                        self.backend.send(Command::SetStickerPack {
+                            source: Some(source),
+                            pack,
+                            sticker: path,
+                            member,
+                        })
+                    }
+                }
+            }
+            Action::SaveChatSticker(origin, path) => {
+                if self.sticker_message_visible(&origin) {
+                    let folder = self.folder_grant(&origin.chat);
+                    self.backend.send(Command::SaveChatSticker {
+                        origin,
+                        path,
+                        folder,
+                    });
+                }
+            }
             Action::SaveSticker(path) => {
-                self.backend.send(Command::SaveSticker { path });
+                self.backend
+                    .send(Command::SaveSticker { source: None, path });
                 self.toast(crate::i18n::gettext(self.locale, "Added to favorites"));
             }
             Action::RemoveRecentSticker(path) => {
@@ -9233,13 +9613,27 @@ impl App {
             Action::SelectStickerShelf(shelf) => {
                 self.sticker_shelf = shelf;
             }
-            Action::ViewStickerPack(message) => {
-                if let Some(chat) = self.open_chat.clone() {
+            Action::ViewStickerPack(origin) => {
+                if self.sticker_message_visible(&origin)
+                    && self.open_chat.as_ref() == Some(&origin.chat)
+                {
+                    self.close_pack_view();
+                    let chat = origin.chat;
+                    let message = origin.message;
+                    let folder = self.folder_grant(&chat);
+                    self.pack_request = self.pack_request.wrapping_add(1);
+                    let scope = crate::model::StickerPackRequest {
+                        account: self.account().id.clone(),
+                        chat,
+                        message,
+                        request: self.pack_request,
+                    };
+                    self.pack_scope = Some(scope.clone());
                     self.sticker_preview = None;
                     self.sticker_preview_pending = true;
                     self.dialog = Some(Dialog::StickerPack);
                     self.backend
-                        .send(Command::ViewStickerPack { chat, message });
+                        .send(Command::ViewStickerPack { scope, folder });
                 }
             }
             Action::PickStickerPicture => {
@@ -9260,14 +9654,11 @@ impl App {
                 }
                 self.dialog = None;
             }
-            Action::AddStickerPack => {
-                if let Some((pack, _)) = &self.sticker_preview {
-                    self.backend.send(Command::AddStickerPack {
-                        dir: pack.dir.clone(),
-                        name: pack.name.clone(),
-                    });
+            Action::AddStickerPack(scope) => {
+                if self.pack_visible(&scope) && self.sticker_preview.is_some() {
+                    self.backend.send(Command::AddStickerPack(scope));
+                    self.close_pack_view();
                 }
-                self.dialog = None;
             }
             Action::ShareStickerPack(dir) => {
                 if let Some(chat) = self.open_chat.clone() {
@@ -9286,6 +9677,7 @@ impl App {
                 member,
             } => {
                 self.backend.send(Command::SetStickerPack {
+                    source: None,
                     pack,
                     sticker,
                     member,
@@ -9295,6 +9687,7 @@ impl App {
                 if let Some(chat) = self.open_chat.clone() {
                     let quoting = self.reply_to.take();
                     self.backend.send(Command::SendSticker {
+                        source: None,
                         chat,
                         path,
                         quoting,
@@ -9503,7 +9896,9 @@ impl App {
                     // Until the worker has read the messages' forwarding
                     // scores; it refuses a batch over the real limit anyway.
                     self.forward_limit = crate::model::FORWARD_LIMIT;
+                    self.forward_grant = self.folder_grant(chat);
                     self.backend.send(Command::ForwardLimit {
+                        folder: self.forward_grant.clone(),
                         from_chat: chat.clone(),
                         messages: messages.clone(),
                     });
@@ -9524,6 +9919,7 @@ impl App {
                 self.dialog = Some(dialog);
             }
             Action::CloseDialog => {
+                self.close_pack_view();
                 if matches!(self.dialog, Some(Dialog::ExportChat { .. }))
                     && self.chat_export.is_some()
                 {
@@ -10143,12 +10539,28 @@ impl App {
                 self.search.clear();
                 self.search_hits.clear();
             }
-            Action::SetChatLockCode(code) => {
-                self.settings.set_chat_lock_code(code.as_deref());
+            Action::SetChatLockCode {
+                current,
+                replacement,
+            } => {
+                let authorized = if self.settings.chat_lock_code_hash.is_some() {
+                    self.settings.verifies_chat_lock_code(&current)
+                } else {
+                    current.is_empty() && replacement.is_some()
+                };
+                if !authorized
+                    || replacement
+                        .as_ref()
+                        .is_some_and(|code| code.trim().is_empty())
+                {
+                    self.toast_error("Check the current code and try again");
+                    return;
+                }
+                self.settings.set_chat_lock_code(replacement.as_deref());
                 self.close_locked_folder();
                 self.search.clear();
                 self.search_hits.clear();
-                self.mark_settings_dirty();
+                self.save_settings();
             }
             Action::SettingsChanged => self.mark_settings_dirty(),
             Action::SetAccountPrivacy { kind, choice } => {
@@ -10419,8 +10831,26 @@ impl App {
                 // chats are gone (`LinkStatus::LoggedOut`), never before.
                 // Every number linked here goes: the lock guards them all.
                 if self.app_lock.is_locked() {
+                    if self.settings.recovery_accounts.is_empty() {
+                        self.settings.recovery_accounts =
+                            self.accounts.iter().map(|slot| slot.id.0.clone()).collect();
+                    }
+                    self.save_settings();
+                    let flushed = self.files.flush(Duration::from_secs(2));
+                    let durable = Settings::load(&self.dirs.settings_file());
+                    if !flushed
+                        || durable.recovery_accounts != self.settings.recovery_accounts
+                        || durable.app_lock_hash != self.settings.app_lock_hash
+                    {
+                        self.toast_error("Cannot save recovery progress. Check storage and retry.");
+                        return;
+                    }
                     self.app_lock.forgetting = crate::app_lock::Forgetting::Unlinking;
-                    for account in &self.accounts {
+                    for account in self
+                        .accounts
+                        .iter()
+                        .filter(|slot| self.settings.recovery_accounts.contains(&slot.id.0))
+                    {
                         account.backend.send(Command::Unlink);
                     }
                 }
@@ -11072,7 +11502,18 @@ impl App {
         if self.settings.app_lock_hash.is_none() || self.app_lock.is_locked() {
             return;
         }
+        self.set_chat_export_permission(false);
+        self.notifications.clear_all();
         self.app_lock.lock();
+        self.sticker_view = None;
+        self.sticker_origin = None;
+        self.clipboard_jobs.clear();
+        self.close_pack_view();
+        self.folder_code_current.clear();
+        self.folder_code_new.clear();
+        self.forward_session
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.forward_grant = None;
         // Nothing private stays readable in the tree behind the lock screen.
         self.announcer.forget_private();
         self.window_focused = false;
@@ -11086,7 +11527,6 @@ impl App {
         // A replied message is never found over the lock screen.
         self.pending_follow = None;
         self.dropping = false;
-        self.notifications.clear_all();
         self.clear_chat_lock_entry();
         if self.dialog == Some(Dialog::UnlockLockedChats) {
             self.dialog = None;
@@ -11149,7 +11589,7 @@ impl App {
         use crate::app_lock::{FormError, Outcome};
         match outcome {
             Outcome::Unlock(matched) => {
-                if !self.app_lock.is_locked() {
+                if !self.app_lock.is_locked() || !self.settings.recovery_accounts.is_empty() {
                     return;
                 }
                 self.app_lock.unlocked(matched);
@@ -11876,6 +12316,13 @@ impl App {
     }
 
     pub fn frame_ui(&mut self, ui: &mut egui::Ui) {
+        if self
+            .pack_scope
+            .as_ref()
+            .is_some_and(|s| !self.pack_visible(s))
+        {
+            self.close_pack_view();
+        }
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
         // Some window managers leave a new window behind the last app (#755).
@@ -12144,6 +12591,7 @@ impl App {
 
     /// Handles dropped files and pasted images for the open chat.
     fn take_drops_and_pastes(&mut self, ctx: &egui::Context) {
+        self.finish_clipboard_files();
         let (dropped, hovering) = ctx.input(|input| {
             let dropped: Vec<PathBuf> = input
                 .raw
@@ -12206,11 +12654,66 @@ impl App {
         });
     }
 
+    fn finish_clipboard_files(&mut self) {
+        let mut waiting = Vec::new();
+        for job in std::mem::take(&mut self.clipboard_jobs) {
+            if self.account().id != job.account
+                || self.open_chat.as_ref() != Some(&job.chat)
+                || self.app_lock.is_locked()
+                || self
+                    .chat(&job.chat)
+                    .is_none_or(|row| row.locked && !self.locked_folder_open())
+            {
+                continue;
+            }
+            match job.result.try_recv() {
+                Ok(Ok(files)) => {
+                    for file in files {
+                        let mut staged = self.prepare_staged(Pending::File(file.path.clone()));
+                        staged.snapshot = Some(file);
+                        self.pending.push(staged);
+                    }
+                    self.focus_composer = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => waiting.push(job),
+                _ => self.toast_error("Could not copy the selected file"),
+            }
+        }
+        self.clipboard_jobs = waiting;
+    }
+
     /// Stages only detected attachments before drawing; queued view actions
     /// remain deferred until the frame ends.
     fn stage_clipboard(&mut self, ctx: &egui::Context, contents: ClipboardPaste) {
         match contents {
-            ClipboardPaste::Files(paths) => self.stage_files(paths),
+            ClipboardPaste::Files(paths) => {
+                let Some(chat) = self.open_chat.clone() else {
+                    return;
+                };
+                let (send, result) = std::sync::mpsc::channel();
+                let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.clipboard_jobs.push(ClipboardJob {
+                    cancelled: cancelled.clone(),
+                    account: self.account().id.clone(),
+                    chat,
+                    result,
+                });
+                let repaint = ctx.clone();
+                let copy = move || {
+                    let files = paths
+                        .iter()
+                        .map(|path| crate::backend::ClipboardFile::snapshot(path, &cancelled))
+                        .collect();
+                    let _ = send.send(files);
+                    repaint.request_repaint();
+                };
+                if cfg!(test) {
+                    copy();
+                    self.finish_clipboard_files();
+                } else {
+                    std::thread::spawn(copy);
+                }
+            }
             ClipboardPaste::Image {
                 width,
                 height,
@@ -13223,6 +13726,7 @@ mod tests {
                 observed_on_whatsapp: true,
                 send_accepted: false,
                 deletion_observed: false,
+                deletion_received_at: None,
                 source: "durable_inbound".into(),
                 markdown_path: PathBuf::from("fixture.md"),
                 attachments: Vec::new(),
@@ -13853,7 +14357,7 @@ mod tests {
             still: None,
             animated: None,
             animated_source: None,
-            mp4: "https://example.test/gif.mp4".into(),
+
             width: 100,
             height: 100,
         };
@@ -14690,6 +15194,7 @@ mod tests {
             Some("Synthetic document.pdf")
         );
         app.attachment_drafts.get_mut(chat).unwrap().pending = vec![Staged {
+            snapshot: None,
             id: 1,
             item: Pending::Picture {
                 width: 1,
@@ -14891,6 +15396,7 @@ mod tests {
                     from_chat,
                     messages,
                     to_chats,
+                    ..
                 } => Some((from_chat, messages, to_chats)),
                 _ => None,
             })
@@ -14908,6 +15414,7 @@ mod tests {
     /// Several recipients are confirmed first, and going back keeps them.
     fn forwarding_to_several_chats_asks_for_confirmation() {
         let mut app = app();
+        app.chats.push(Chat::new("source".into(), "Source".into()));
         let (backend, mut commands) = Backend::recording();
         app.backend = backend;
         let ctx = egui::Context::default();
@@ -14917,7 +15424,7 @@ mod tests {
         let dialog = forward_dialog(&["m1", "m2"]);
         app.apply(Action::ShowDialog(dialog.clone()), &ctx);
         assert!(
-            matches!(commands.try_recv(), Ok(Command::ForwardLimit { from_chat, messages })
+            matches!(commands.try_recv(), Ok(Command::ForwardLimit { from_chat, messages, .. })
                 if from_chat == "source" && messages == ["m1", "m2"]),
             "opening the dialog asks for the limit"
         );
@@ -14968,6 +15475,7 @@ mod tests {
     #[test]
     fn forwarding_to_one_chat_needs_no_confirmation() {
         let mut app = app();
+        app.chats.push(Chat::new("source".into(), "Source".into()));
         let (backend, mut commands) = Backend::recording();
         app.backend = backend;
         let ctx = egui::Context::default();
@@ -14994,6 +15502,7 @@ mod tests {
     #[test]
     fn forwarding_takes_at_most_five_chats() {
         let mut app = app();
+        app.chats.push(Chat::new("source".into(), "Source".into()));
         let (backend, mut commands) = Backend::recording();
         app.backend = backend;
         let ctx = egui::Context::default();
@@ -15021,6 +15530,7 @@ mod tests {
     #[test]
     fn a_message_forwarded_many_times_goes_to_one_chat() {
         let mut app = app();
+        app.chats.push(Chat::new("source".into(), "Source".into()));
         let (backend, mut commands) = Backend::recording();
         app.backend = backend;
         let ctx = egui::Context::default();
@@ -15068,6 +15578,7 @@ mod tests {
     fn forwarding_rechecks_destinations_before_sending() {
         for left in [false, true] {
             let mut app = app();
+            app.chats.push(Chat::new("source".into(), "Source".into()));
             app.locale = crate::i18n::Locale::PortugueseBrazil;
             let (backend, mut commands) = Backend::recording();
             app.backend = backend;
@@ -15430,7 +15941,9 @@ mod tests {
         assert!(!app.new_contact_pending);
         assert!(app.new_contact_request.is_none());
         assert!(app.new_contact_dialog_request.is_none());
+        assert!(app.dialog.is_none());
         app.handle_link(LinkStatus::Connected, true);
+        app.apply(Action::ShowDialog(Dialog::NewContact), &ctx);
         app.apply(lookup(), &ctx);
         let retry = app.new_contact_request.unwrap();
         assert_ne!(retry, old_request);
@@ -15687,7 +16200,7 @@ mod tests {
             still: None,
             animated: None,
             animated_source: None,
-            mp4: String::new(),
+
             width: 200,
             height: 200,
         };
@@ -17224,6 +17737,102 @@ mod tests {
     }
 
     #[test]
+    fn f034_a_lock_removes_only_its_received_tiles_and_rejects_the_queued_click() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::headless(AppDirs::under(root.path()), Settings::default());
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let peers = ["101@s.whatsapp.net", "102@s.whatsapp.net"];
+        let mut sources = Vec::new();
+        for (i, peer) in peers.into_iter().enumerate() {
+            app.chats.push(Chat::new(peer.into(), "Fixture".into()));
+            sources.push(crate::model::ReceivedSticker {
+                account: app.account().id.clone(),
+                session: 1,
+                generation: 1,
+                chat: peer.into(),
+                message: format!("id-{i}"),
+                path: root.path().join(format!("{i}.webp")),
+            });
+        }
+        let mut shelf = stickers_event(vec![]);
+        if let Event::Stickers { received, .. } = &mut shelf {
+            *received = sources.clone();
+        }
+        app.apply_backend_event(shelf, true);
+        app.open_chat = Some(peers[1].into());
+        app.picker_sticker_action(
+            sources[0].path.clone(),
+            crate::model::ReceivedStickerUse::Favorite,
+        );
+        let action = app.actions.pop().unwrap();
+        let mut locked = app.chat(peers[0]).unwrap().clone();
+        locked.locked = true;
+        app.apply_backend_event(Event::ChatUpdated(Box::new(locked)), true);
+        assert_eq!(app.stickers_received, [sources[1].path.clone()]);
+        app.apply(action, &egui::Context::default());
+        assert!(
+            !std::iter::from_fn(|| commands.try_recv().ok())
+                .any(|c| matches!(c, Command::SaveSticker { .. }))
+        );
+        app.picker_sticker_action(
+            sources[1].path.clone(),
+            crate::model::ReceivedStickerUse::Favorite,
+        );
+        let permitted = app.actions.pop().unwrap();
+        app.apply(permitted, &egui::Context::default());
+        assert!(
+            std::iter::from_fn(|| commands.try_recv().ok()).any(
+                |c| matches!(c, Command::SaveSticker { source: Some(s), .. } if s == sources[1])
+            )
+        );
+    }
+
+    #[test]
+    fn f042_only_the_add_button_drawn_for_the_current_pack_may_save_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::headless(AppDirs::under(root.path()), Settings::default());
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let chat = "101@s.whatsapp.net";
+        app.chats.push(Chat::new(chat.into(), "Sender".into()));
+        app.open_chat = Some(chat.into());
+        let first = crate::model::StickerMessage {
+            account: app.account().id.clone(),
+            chat: chat.into(),
+            message: "one".into(),
+        };
+        let mut second = first.clone();
+        second.message = "two".into();
+        let ctx = egui::Context::default();
+        app.apply(Action::ViewStickerPack(first), &ctx);
+        let stale = app.pack_scope.clone().unwrap();
+        app.apply(Action::ViewStickerPack(second), &ctx);
+        let current = app.pack_scope.clone().unwrap();
+        let pack = StickerPack {
+            name: "Current".into(),
+            dir: root.path().join("current"),
+            stickers: vec![],
+            local: false,
+        };
+        app.apply_backend_event(
+            Event::StickerPackPreview(current.clone(), Ok((pack, "Phone".into()))),
+            true,
+        );
+        app.apply(Action::AddStickerPack(stale), &ctx);
+        assert_eq!(app.pack_scope.as_ref(), Some(&current));
+        assert!(
+            !std::iter::from_fn(|| commands.try_recv().ok())
+                .any(|cmd| matches!(cmd, Command::AddStickerPack(_)))
+        );
+        app.apply(Action::AddStickerPack(current.clone()), &ctx);
+        assert!(
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .any(|cmd| matches!(cmd, Command::AddStickerPack(scope) if scope == current))
+        );
+    }
+
+    #[test]
     fn a_new_pack_is_selected_once_the_backend_lists_it() {
         let root = tempfile::tempdir().unwrap();
         let (mut app, events) = App::headless(AppDirs::under(root.path()), Settings::default());
@@ -17568,9 +18177,12 @@ mod tests {
         }
         let (mut app, ctx) = clipboard_app();
         let mut passes = 0;
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("fixture.png");
+        std::fs::write(&file, b"synthetic attachment").unwrap();
         let mut output = ctx.run_ui(
             egui::RawInput {
-                dropped_files: vec![std::sync::Arc::new(FixtureDrop("fixture.png".into()))],
+                dropped_files: vec![std::sync::Arc::new(FixtureDrop(file))],
                 ..Default::default()
             },
             |ui| {
@@ -17905,9 +18517,50 @@ mod tests {
             [
                 Staged { item: Pending::File(first), .. },
                 Staged { item: Pending::File(second), .. }
-            ] if *first == pdf && *second == zip
+            ] if first.file_name() == pdf.file_name() && second.file_name() == zip.file_name() && *first != pdf && *second != zip
         ));
+        let Pending::File(copy) = &app.pending[0].item else {
+            panic!("missing file")
+        };
+        let copy = copy.clone();
+        std::fs::write(&pdf, b"replacement").unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), b"%PDF-fixture");
+        app.pending.clear();
+        assert!(!copy.exists());
         assert_eq!(app.composer, "caption", "the file name is not pasted");
+    }
+
+    #[test]
+    fn clipboard_snapshots_follow_the_send_and_retire_when_their_account_is_parked() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("picked.pdf");
+        std::fs::write(&source, b"approved").unwrap();
+        let (mut app, ctx) = clipboard_app();
+        let (backend, mut commands) = Backend::recording();
+        app.account_mut().backend = backend;
+        app.stage_clipboard(&ctx, ClipboardPaste::Files(vec![source.clone()]));
+        let copy = app.pending[0].snapshot.as_ref().unwrap().path.clone();
+        std::fs::write(&source, b"substituted").unwrap();
+        let account = app.account().id.clone();
+        app.send_pending(account, "fixture".into(), String::new(), Vec::new());
+        while let Ok(command) = commands.try_recv() {
+            if let Command::SendFiles {
+                paths, snapshots, ..
+            } = command
+            {
+                assert_eq!(paths.as_slice(), std::slice::from_ref(&copy));
+                assert_eq!(std::fs::read(&paths[0]).unwrap(), b"approved");
+                assert_eq!(snapshots.len(), 1);
+                break;
+            }
+        }
+        assert!(!copy.exists());
+        app.stage_clipboard(&ctx, ClipboardPaste::Files(vec![source]));
+        let copy = app.pending[0].snapshot.as_ref().unwrap().path.clone();
+        app.save_attachment_draft("fixture");
+        assert!(copy.exists());
+        app.park_composer();
+        assert!(!copy.exists());
     }
 
     #[test]
@@ -17963,7 +18616,9 @@ mod tests {
         }
         assert_eq!(reads, 1);
         assert_eq!(app.pending.len(), 1);
-        assert!(matches!(&app.pending[0].item, Pending::File(path) if *path == file));
+        assert!(
+            matches!(&app.pending[0].item, Pending::File(path) if path.file_name() == file.file_name() && *path != file)
+        );
     }
 
     /// A paste that finds nothing says why for the log, naming no file.
@@ -22383,6 +23038,7 @@ mod tests {
         app.backend = backend;
         let ctx = egui::Context::default();
         let chat = "fixture@s.whatsapp.net";
+        app.chats.push(Chat::new(chat.into(), "Source".into()));
         app.open_chat = Some(chat.into());
         app.chats
             .push(Chat::new("other@s.whatsapp.net".into(), "Other".into()));
@@ -22705,8 +23361,54 @@ mod tests {
         })
     }
 
-    /// A link typed in the composer is asked for once the text has rested
-    /// for half a second, and not before.
+    #[test]
+    fn untouched_external_template_never_dispatches_a_page_or_image_request() {
+        let (mut app, mut commands, _) = composer_preview_app();
+        app.apply(
+            Action::PrefillComposer {
+                chat: PREVIEW_CHAT.into(),
+                text: PREVIEW_URL.into(),
+            },
+            &egui::Context::default(),
+        );
+        for at in [0.0, 1.0, 10.0] {
+            app.watch_link_preview(at);
+        }
+        assert!(preview_fetches(&mut commands).is_empty());
+        assert!(app.shown_preview().is_none());
+        rest_on(&mut app, &format!("my words {PREVIEW_URL}"), 11.0);
+        assert_eq!(preview_fetches(&mut commands), [PREVIEW_URL]);
+    }
+
+    #[test]
+    fn external_template_cannot_reuse_an_earlier_page_or_its_preview_image() {
+        let (mut app, mut commands, _) = composer_preview_app();
+        let url = "https://page.example/article";
+        rest_on(&mut app, &format!("my draft {url}"), 1.0);
+        assert_eq!(preview_fetches(&mut commands), [url]);
+
+        // A reply to the earlier user-initiated fetch arrives just after a
+        // link fills the empty composer on the same account and chat.
+        app.composer.clear();
+        app.apply(
+            Action::PrefillComposer {
+                chat: PREVIEW_CHAT.into(),
+                text: url.into(),
+            },
+            &egui::Context::default(),
+        );
+        let mut previous = composed_preview(url);
+        previous.thumbnail = Some(vec![1, 2, 3]);
+        app.link_preview_arrived(url.into(), Some(previous));
+        assert!(app.current_preview().is_none());
+        app.watch_link_preview(2.0);
+        app.watch_link_preview(3.0);
+        assert!(preview_fetches(&mut commands).is_empty());
+        send_composer(&mut app);
+        assert_eq!(sent_preview(&mut commands), Some(None));
+    }
+
+    /// A link typed in the composer is asked for once its text has rested.
     #[test]
     fn composer_preview_link_in_composer_requests_preview_after_pause() {
         let mut app = app();
@@ -22972,6 +23674,7 @@ mod tests {
     fn composer_preview_staged_attachment_requests_nothing() {
         let (mut app, mut commands, _events) = composer_preview_app();
         app.pending.push(Staged {
+            snapshot: None,
             id: 1,
             item: Pending::File("a.png".into()),
             preview: None,
@@ -22993,6 +23696,7 @@ mod tests {
         assert_eq!(preview_fetches(&mut commands), [PREVIEW_URL]);
         app.composer_preview.as_mut().unwrap().state = LinkPreviewState::Dismissed;
         app.pending.push(Staged {
+            snapshot: None,
             id: 1,
             item: Pending::File("a.png".into()),
             preview: None,
@@ -23262,7 +23966,7 @@ mod tests {
                 still: None,
                 animated: None,
                 animated_source: None,
-                mp4: "https://example.invalid/fixture.mp4".into(),
+
                 width: 2,
                 height: 2,
             }),
@@ -24270,7 +24974,7 @@ mod tests {
                         still: None,
                         animated: None,
                         animated_source: None,
-                        mp4: "https://example.invalid/fixture.mp4".into(),
+
                         width: 2,
                         height: 2,
                     }),
@@ -26492,6 +27196,165 @@ mod tests {
     }
 
     #[test]
+    fn settings_cannot_replace_or_remove_a_folder_code_without_current_proof() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.settings.set_chat_lock_code(Some("original"));
+        for proposed in [Some("replacement".to_owned()), None] {
+            app.apply(
+                Action::SetChatLockCode {
+                    current: "wrong".into(),
+                    replacement: proposed,
+                },
+                &ctx,
+            );
+            assert!(app.settings.verifies_chat_lock_code("original"));
+        }
+    }
+
+    fn locked_chat_after_attempted_code_replacement() -> (App, egui::Context) {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let mut row = Chat::new("protected".into(), "Protected".into());
+        row.locked = true;
+        app.chats = vec![row];
+        app.settings.set_chat_lock_code(Some("owner"));
+        app.apply(
+            Action::SetChatLockCode {
+                current: String::new(),
+                replacement: Some("guess".into()),
+            },
+            &ctx,
+        );
+        app.search = "guess".into();
+        app.apply(Action::OpenLockedFolder, &ctx);
+        assert!(!app.locked_folder_open());
+        (app, ctx)
+    }
+
+    #[test]
+    fn replacement_code_cannot_remove_a_stored_conversation_lock() {
+        let (mut app, ctx) = locked_chat_after_attempted_code_replacement();
+        app.apply(Action::SetLocked("protected".into(), false), &ctx);
+        assert!(app.chat("protected").unwrap().locked);
+        app.search = "owner".into();
+        app.apply(Action::OpenLockedFolder, &ctx);
+        app.apply(Action::SetLocked("protected".into(), false), &ctx);
+        assert!(!app.chat("protected").unwrap().locked);
+    }
+
+    #[test]
+    fn rejected_code_keeps_the_original_out_of_the_deleted_view() {
+        let (mut app, ctx) = locked_chat_after_attempted_code_replacement();
+        let mut saved = deleted_fixture(42);
+        saved.canonical_chat = "protected".into();
+        app.deleted_messages.push(saved);
+        app.apply(Action::SetLocked("protected".into(), false), &ctx);
+        assert!(crate::ui::deleted::selected_anchor_sequences(&app).is_empty());
+        app.search = "owner".into();
+        app.apply(Action::OpenLockedFolder, &ctx);
+        app.apply(Action::SetLocked("protected".into(), false), &ctx);
+        assert_eq!(crate::ui::deleted::selected_anchor_sequences(&app), [42]);
+    }
+
+    #[test]
+    fn rejected_code_cannot_export_a_deleted_original() {
+        let (mut app, ctx) = locked_chat_after_attempted_code_replacement();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        app.apply(Action::SetLocked("protected".into(), false), &ctx);
+        app.apply(
+            Action::ExportDeletedChat {
+                chat: "protected".into(),
+            },
+            &ctx,
+        );
+        assert!(commands.try_recv().is_err());
+        assert!(app.capture_export.is_none());
+    }
+
+    #[test]
+    fn play_in_another_chat_cannot_resume_speech_after_the_source_locks() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        for id in ["source", "destination"] {
+            app.chats.push(Chat::new(id.into(), id.into()));
+        }
+        app.open_chat = Some("destination".into());
+        app.player.hold_paused("private-clip");
+        app.voice_clip_chat = Some("source".into());
+        assert!(app.voice_elsewhere().is_some());
+        let mut locked = app.chat("source").unwrap().clone();
+        locked.locked = true;
+        app.handle_chat_updated(locked, true);
+        app.apply(Action::ToggleVoice, &ctx);
+        assert!(app.player.current().is_none());
+        assert!(app.voice_elsewhere().is_none());
+    }
+
+    #[test]
+    fn stale_starred_refresh_cannot_reinsert_a_retired_or_locked_chat() {
+        let mut app = app();
+        app.chats
+            .push(Chat::new("readable".into(), "Readable".into()));
+        let mut private = Chat::new("canonical".into(), "Canonical".into());
+        private.locked = true;
+        app.chats.push(private);
+        let entries = ["retired", "canonical", "readable"].map(|chat| crate::archive::Starred {
+            message: message(chat, "star", 10),
+            starred_at: 10,
+        });
+        app.apply_backend_event(Event::StarredList(Vec::from(entries)), true);
+        assert_eq!(app.starred.len(), 1);
+        assert_eq!(app.starred[0].message.chat, "readable");
+    }
+
+    #[test]
+    fn local_lock_revokes_the_forward_dialog_and_pending_voice_from_another_chat() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        for id in ["source", "destination"] {
+            app.chats.push(Chat::new(id.into(), id.into()));
+        }
+        app.open_chat = Some("destination".into());
+        app.apply(Action::ShowDialog(forward_dialog(&["message"])), &ctx);
+        app.apply(Action::ToggleForwardRecipient("destination".into()), &ctx);
+        app.voice_wanted = Some(("source".into(), "voice".into(), Instant::now()));
+        app.voice_clip_chat = Some("source".into());
+        app.apply(Action::SetLocked("source".into(), true), &ctx);
+        assert!(app.dialog.is_none());
+        assert!(app.voice_clip_chat.is_none() && app.voice_wanted.is_none());
+    }
+
+    #[test]
+    fn retiring_an_alias_immediately_removes_its_star_and_forward_dialog() {
+        let mut app = app();
+        app.chats.push(Chat::new("source".into(), "Source".into()));
+        app.show_starred = true;
+        app.starred.push(crate::archive::Starred {
+            message: message("source", "private", 10),
+            starred_at: 10,
+        });
+        app.apply(
+            Action::ShowDialog(forward_dialog(&["private"])),
+            &egui::Context::default(),
+        );
+        let mut canonical = Chat::new("destination".into(), "Destination".into());
+        canonical.locked = true;
+        app.apply_backend_event(
+            Event::BlocklistMapped {
+                from: "source".into(),
+                to: canonical.id.clone(),
+                chats: vec![canonical],
+                state: Default::default(),
+            },
+            true,
+        );
+        assert!(app.starred.is_empty());
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
     fn locked_conversations_close_on_back_code_changes_and_window_close() {
         for exit in ["back", "change-code", "clear-code", "window"] {
             let mut app = app();
@@ -26509,8 +27372,20 @@ mod tests {
             assert!(app.current_chat().is_some());
             match exit {
                 "back" => app.apply(Action::CloseLockedFolder, &ctx),
-                "change-code" => app.apply(Action::SetChatLockCode(Some("new-code".into())), &ctx),
-                "clear-code" => app.apply(Action::SetChatLockCode(None), &ctx),
+                "change-code" => app.apply(
+                    Action::SetChatLockCode {
+                        current: "fixture-code".into(),
+                        replacement: Some("new-code".into()),
+                    },
+                    &ctx,
+                ),
+                "clear-code" => app.apply(
+                    Action::SetChatLockCode {
+                        current: "fixture-code".into(),
+                        replacement: None,
+                    },
+                    &ctx,
+                ),
                 "window" => app.window_gone(),
                 _ => unreachable!(),
             }
@@ -28320,6 +29195,52 @@ mod app_lock_tests {
         finish(&mut app, &ctx);
         assert_eq!(app.settings.app_lock_hash, None);
         assert_eq!(app.app_lock.form, None);
+    }
+
+    #[test]
+    fn restart_halfway_through_recovery_retains_the_verifier_and_pending_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::under(dir.path());
+        let pending = AccountId::parse("2").unwrap();
+        let (mut app, _) = App::headless(dirs.clone(), settings(Some(PASSWORD)));
+        let other = crate::account::Account::detached(&dirs, pending.clone(), Default::default())
+            .unwrap()
+            .0;
+        app.accounts.push(other);
+        app.apply(Action::UnlinkLockedApp, &egui::Context::default());
+        assert_eq!(app.settings.recovery_accounts.len(), 2);
+        app.handle_link(LinkStatus::LoggedOut, true);
+        assert!(app.files.flush(Duration::from_secs(2)));
+        drop(app);
+        let saved = Settings::load(&dirs.settings_file());
+        assert_eq!(saved.recovery_accounts, [pending.as_str()]);
+        let (mut restarted, _) = App::headless(dirs.clone(), saved);
+        let other = crate::account::Account::detached(&dirs, pending, Default::default())
+            .unwrap()
+            .0;
+        restarted.accounts.push(other);
+        restarted.active = 1;
+        restarted.handle_link(LinkStatus::Failed("fixture archive locked".into()), true);
+        assert!(restarted.app_lock.is_locked() && restarted.settings.app_lock_hash.is_some());
+        restarted.handle_link(LinkStatus::LoggedOut, true);
+        assert!(!restarted.app_lock.is_locked() && restarted.settings.app_lock_hash.is_none());
+        assert!(restarted.files.flush(Duration::from_secs(2)));
+        assert!(
+            Settings::load(&dirs.settings_file())
+                .recovery_accounts
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn recovery_clears_the_prelock_contact_dialog_before_showing_login() {
+        let mut app = unlocked_app();
+        app.dialog = Some(Dialog::NewContact);
+        app.new_contact_name = "Private draft".into();
+        app.lock_app();
+        app.apply(Action::UnlinkLockedApp, &egui::Context::default());
+        app.handle_link(LinkStatus::LoggedOut, true);
+        assert!(app.dialog.is_none() && app.new_contact_name.is_empty());
     }
 
     #[test]

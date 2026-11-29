@@ -27,6 +27,7 @@ pub(super) struct CallRuntime {
     pub(super) frames: Option<async_channel::Receiver<VideoTick>>,
     /// Whether the media-plane watcher was started for this call's handle.
     watching: bool,
+    pictures: Arc<std::sync::Mutex<crate::backend::CallPictures>>,
     /// The snapshot the UI was last handed, so the periodic check publishes only real changes.
     last: CallUpdate,
 }
@@ -54,6 +55,7 @@ impl CallRuntime {
             events,
             frames,
             watching: false,
+            pictures: Default::default(),
             last,
         }
     }
@@ -70,6 +72,7 @@ impl CallRuntime {
             events,
             frames,
             watching: false,
+            pictures: Default::default(),
             last,
         }
     }
@@ -182,6 +185,7 @@ impl Worker {
     /// `Jid` that reaches the window is: a privacy id becomes the phone number once it is known. Our
     /// own entry on the roster is left out, since the call screen draws the others.
     fn canonical_call(&self, mut update: CallUpdate) -> CallUpdate {
+        update.chat = self.canonical_str(&update.chat);
         if let Some(group) = update.group.as_mut() {
             group.caller = group.caller.as_deref().map(|id| self.canonical_str(id));
             for person in &mut group.participants {
@@ -445,7 +449,31 @@ impl Worker {
         }
     }
 
-    pub(super) async fn answer_call(&mut self) {
+    /// Runs the answer operation only for the account, offer and mode shown on Accept.
+    fn consented_offer(
+        &self,
+        account: &crate::model::AccountId,
+        generation: u64,
+        video: bool,
+    ) -> bool {
+        account == &self.dirs.id
+            && self.call.as_ref().is_some_and(|runtime| {
+                let offer = runtime.call.update();
+                offer.phase == calls::CallPhase::Incoming
+                    && offer.generation == generation
+                    && offer.video == video
+            })
+    }
+
+    pub(super) async fn answer_call(
+        &mut self,
+        account: &crate::model::AccountId,
+        generation: u64,
+        video: bool,
+    ) {
+        if !self.consented_offer(account, generation, video) {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -651,6 +679,23 @@ impl Worker {
         }
     }
 
+    fn queue_call_picture(&self, update: impl FnOnce(&mut crate::backend::CallPictures)) {
+        let Some(runtime) = self.call.as_ref().filter(|_| self.privacy_ready) else {
+            return;
+        };
+        let mut pictures = runtime.pictures.lock().unwrap_or_else(|e| e.into_inner());
+        let wake =
+            pictures.local.is_none() && pictures.remote.is_none() && pictures.members.is_empty();
+        update(&mut pictures);
+        drop(pictures);
+        if wake {
+            self.emit(Event::CallVideo {
+                generation: runtime.call.generation(),
+                pictures: runtime.pictures.clone(),
+            });
+        }
+    }
+
     /// One video frame from the current call, straight to the UI.
     pub(super) fn call_frame(&mut self, tick: VideoTick) {
         match tick {
@@ -660,11 +705,7 @@ impl Worker {
                 }
             }
             VideoTick::Local(image) => {
-                self.emit(Event::CallVideo {
-                    local: Some(image),
-                    remote: None,
-                    from: None,
-                });
+                self.queue_call_picture(|pictures| pictures.local = Some(image));
             }
             VideoTick::RemoteFrom { sender, image } => {
                 // A group member's picture, for their own tile, under the id their tile has.
@@ -675,10 +716,13 @@ impl Worker {
                 else {
                     return;
                 };
-                self.emit(Event::CallVideo {
-                    local: None,
-                    remote: Some(image),
-                    from: Some(self.canonical_str(&id)),
+                let member = self.canonical_str(&id);
+                self.queue_call_picture(|pictures| {
+                    if pictures.members.len() < calls::MAX_REMOTE_STREAMS
+                        || pictures.members.contains_key(&member)
+                    {
+                        pictures.members.insert(member, image);
+                    }
                 });
                 // Their tile turns from their photo to their picture.
                 if first && let Some(runtime) = self.call.as_ref() {
@@ -699,11 +743,7 @@ impl Worker {
                     .as_ref()
                     .is_none_or(|runtime| runtime.call.peer_video_visible());
                 if still_sending {
-                    self.emit(Event::CallVideo {
-                        local: None,
-                        remote: Some(image),
-                        from: None,
-                    });
+                    self.queue_call_picture(|pictures| pictures.remote = Some(image));
                 }
                 if first && let Some(runtime) = self.call.as_ref() {
                     let update = self.canonical_call(runtime.call.update());
@@ -1406,6 +1446,92 @@ fn rings_in(chat: &str, group: bool) -> bool {
 mod tests {
     use super::*;
 
+    fn incoming_test_call(video: bool) -> CallRuntime {
+        let mut offer = crate::calls::test_offers::group_offer(Vec::new());
+        if let whatsapp_rust::types::call::CallAction::Offer { is_video, .. } = &mut offer.action {
+            *is_video = video;
+        }
+        CallRuntime::new(
+            Call::ringing("101@s.whatsapp.net".into(), Box::new(offer), video),
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn f007_replacing_the_displayed_offer_leaves_the_new_offer_ringing() {
+        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
+        let account = worker.dirs.id.clone();
+        worker.call = Some(incoming_test_call(false));
+        let displayed = worker.call.as_ref().unwrap().call.generation();
+        assert!(worker.consented_offer(&account, displayed, false));
+        worker.call = Some(incoming_test_call(false));
+        let next = worker.call.as_ref().unwrap().call.generation();
+        assert_ne!(displayed, next);
+        worker
+            .handle_command(Command::AnswerCall {
+                account: account.clone(),
+                generation: displayed,
+                video: false,
+            })
+            .await;
+        assert!(!worker.consented_offer(&account, displayed, false));
+        assert!(worker.consented_offer(&account, next, false));
+        assert!(!worker.consented_offer(&crate::model::AccountId("different".into()), next, false));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn f041_voice_consent_cannot_activate_a_replacement_video_offer() {
+        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
+        let account = worker.dirs.id.clone();
+        worker.call = Some(incoming_test_call(false));
+        let voice = worker.call.as_ref().unwrap().call.generation();
+        worker.call = Some(incoming_test_call(true));
+        let video = worker.call.as_ref().unwrap().call.generation();
+        for generation in [voice, video] {
+            worker
+                .handle_command(Command::AnswerCall {
+                    account: account.clone(),
+                    generation,
+                    video: false,
+                })
+                .await;
+            assert!(!worker.consented_offer(&account, generation, false));
+        }
+        assert!(worker.consented_offer(&account, video, true));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn f030_a_stalled_interface_queues_one_wakeup_and_only_the_newest_camera_picture() {
+        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
+        worker.call = Some(incoming_test_call(true));
+        let generation = worker.call.as_ref().unwrap().call.generation();
+        for red in 0..20 {
+            worker.call_frame(VideoTick::Local(std::sync::Arc::new(
+                egui::ColorImage::filled([2, 2], egui::Color32::from_rgb(red, 0, 0)),
+            )));
+        }
+        let Event::CallVideo {
+            generation: actual,
+            pictures,
+        } = events.try_recv().unwrap()
+        else {
+            panic!("expected a frame");
+        };
+        assert_eq!(actual, generation);
+        assert!(events.try_recv().is_err());
+        let latest = std::mem::take(&mut *pictures.lock().unwrap());
+        assert_eq!(
+            latest.local.unwrap().pixels[0],
+            egui::Color32::from_rgb(19, 0, 0)
+        );
+        worker.call_frame(VideoTick::Local(std::sync::Arc::new(
+            egui::ColorImage::filled([2, 2], egui::Color32::BLACK),
+        )));
+        assert!(matches!(events.try_recv(), Ok(Event::CallVideo { .. })));
+    }
+
     /// A group call reaches the window under the app's own ids, without our own roster entry, and
     /// is filed in its group, under the member who rang, once it is over.
     #[test]
@@ -1453,8 +1579,7 @@ mod tests {
         let events: Vec<Event> = events.try_iter().collect();
         assert!(events.iter().any(|event| matches!(
             event,
-            Event::CallVideo { from: Some(id), remote: Some(_), .. }
-                if id == "15550002222@s.whatsapp.net"
+            Event::CallVideo { pictures, .. } if pictures.lock().unwrap().members.contains_key("15550002222@s.whatsapp.net")
         )));
         assert!(events.iter().any(|event| matches!(
             event,

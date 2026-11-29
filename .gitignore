@@ -8,6 +8,8 @@
 /.cache/
 
 /dist/
+/security/
+/wassup-vulnops5.4.zip
 
 .DS_Store
 

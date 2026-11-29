@@ -228,6 +228,33 @@ impl Text {
     }
 }
 
+/// The displayed invocation and the archived reply command must resolve the
+/// same sole card. Multiple card families at any level have no authority.
+pub(super) fn visible_base(mut base: &wa::Message) -> Option<&wa::Message> {
+    loop {
+        let families = [
+            base.interactive_message.is_set(),
+            base.buttons_message.is_set(),
+            base.list_message.is_set(),
+            base.template_message.is_set(),
+            base.buttons_response_message.is_set(),
+            base.list_response_message.is_set(),
+            base.interactive_response_message.is_set(),
+            base.template_button_reply_message.is_set(),
+        ]
+        .into_iter()
+        .filter(|set| *set)
+        .count();
+        if families > 1 || (families != 0 && base.bot_invoke_message.is_set()) {
+            return None;
+        }
+        match super::bot_replies::invoked(base) {
+            Some(inner) => base = inner,
+            None => return Some(base),
+        }
+    }
+}
+
 pub(super) fn classify(base: &wa::Message) -> Option<Content> {
     let text = parse(base)?;
     Some(text.finish(base, is_request(base)))
@@ -1186,6 +1213,8 @@ mod tests {
                     let mut proto = Header::default();
                     proto.media = Some(HeaderMedia::ImageMessage(Box::new({
                         let mut proto = wa::message::ImageMessage::default();
+                        use sha2::Digest;
+                        proto.file_sha256 = Some(sha2::Sha256::digest([index as u8]).to_vec());
                         proto.direct_path = Some(format!("/image-{index}"));
                         proto.media_key = Some(vec![index as u8; 32]);
                         proto.jpeg_thumbnail = Some(vec![index as u8]);
@@ -1312,6 +1341,22 @@ mod tests {
         let paths = worker.archive.carousel_media_paths().unwrap();
         assert_eq!(paths.len(), 1);
         assert_eq!(paths[0].2, 1);
+        // A historical repair assigned both cards to the same existing file.
+        let cache = worker.dirs.media_cache_dir();
+        std::fs::create_dir_all(&cache).unwrap();
+        let candidate = cache.join("carousel.jpg");
+        std::fs::write(&candidate, [1]).unwrap();
+        for index in 0..2 {
+            worker
+                .archive
+                .put_media_path_at(PEER, &row.id, Some(index), Some(&candidate))
+                .unwrap();
+        }
+        Worker::relocate_media(&worker.archive, &cache).unwrap();
+        assert_eq!(
+            worker.archive.carousel_media_paths().unwrap(),
+            vec![(PEER.into(), row.id, 1, candidate)]
+        );
     }
 
     #[test]

@@ -209,7 +209,7 @@ impl Worker {
             cancelled: cancelled.clone(),
             task: None,
         });
-        let archive_path = self.dirs.archive_db();
+        let archive_reader = self.archive.reader();
         let syncing = self.syncing;
         let now = crate::util::now();
         let commands = self.commands.clone();
@@ -217,7 +217,7 @@ impl Worker {
             let projected =
                 tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<RetainedMessage>> {
                     anyhow::ensure!(!cancelled.load(Ordering::Acquire), "Projection cancelled");
-                    let archive = Archive::export_reader(&archive_path)?;
+                    let archive = archive_reader?.open()?;
                     let _snapshot = archive.read_snapshot()?;
                     let mut rows = Vec::new();
                     for (chat, anchors) in chats {
@@ -669,6 +669,7 @@ mod tests {
             observed_on_whatsapp: true,
             send_accepted: false,
             deletion_observed: false,
+            deletion_received_at: None,
             markdown_path: PathBuf::new(),
             attachments: Vec::new(),
             history: Vec::new(),

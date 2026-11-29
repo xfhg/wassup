@@ -1,7 +1,7 @@
 //! Explicit plaintext exports from the encrypted permanent archive.
 
 use super::*;
-use crate::backend::CaptureExportSelection;
+use crate::backend::{CaptureExportSelection, StagedExport};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Default)]
@@ -35,6 +35,7 @@ impl Worker {
         self.privacy_snapshot = true;
         self.privacy_retry = Instant::now();
         self.recheck_capture_export();
+        self.recheck_chat_export();
         self.emit(Event::DeletedUnavailable);
     }
 
@@ -83,15 +84,19 @@ impl Worker {
         &self,
         selection: &CaptureExportSelection,
     ) -> anyhow::Result<Vec<String>> {
-        anyhow::ensure!(
-            self.chat_export.allowed && self.privacy_ready && self.privacy_confirmed,
-            "Export is not available while locked or waiting for privacy settings"
-        );
         let requested = match selection {
             CaptureExportSelection::Chats(chats) => chats.as_slice(),
             CaptureExportSelection::DeletedChat(chat) => std::slice::from_ref(chat),
             CaptureExportSelection::Attachment { chat, .. } => std::slice::from_ref(chat),
         };
+        self.export_chat_aliases(requested)
+    }
+
+    pub(super) fn export_chat_aliases(&self, requested: &[String]) -> anyhow::Result<Vec<String>> {
+        anyhow::ensure!(
+            self.chat_export.allowed && self.privacy_ready && self.privacy_confirmed,
+            "Export is not available while locked or waiting for privacy settings"
+        );
         anyhow::ensure!(
             !requested.is_empty(),
             "No unlocked chats are available for export"
@@ -236,7 +241,7 @@ impl Worker {
             .unwrap_or(capture.root())
             .to_path_buf();
         let roots = [self.dirs.state.clone(), self.dirs.cache.clone()];
-        let archive_path = self.dirs.archive_db();
+        let archive_reader = self.archive.reader();
         let identity = self.deleted_identity();
         let syncing = self.syncing;
         let commands = self.commands.clone();
@@ -244,7 +249,7 @@ impl Worker {
         job.chats = chats.clone();
         job.task = Some(tokio::task::spawn_blocking(move || {
             let outcome =
-                (|| -> anyhow::Result<PathBuf> {
+                (|| -> anyhow::Result<StagedExport> {
                     anyhow::ensure!(!cancelled.load(Ordering::Acquire), "Export cancelled");
                     let parent = match &selection {
                         CaptureExportSelection::Chats(_)
@@ -281,12 +286,14 @@ impl Worker {
                                 .ok_or_else(|| anyhow::anyhow!("Choose a file name"))?,
                         ),
                     };
+                    let staged = StagedExport::new(destination)?;
+                    let destination = staged.payload();
                     match selection {
                         CaptureExportSelection::Chats(_) => {
                             capture.export_readable_cancellable(&destination, &chats, &cancelled)?
                         }
                         CaptureExportSelection::DeletedChat(chat) => {
-                            let archive = Archive::export_reader(&archive_path)?;
+                            let archive = archive_reader?.open()?;
                             let _snapshot = archive.read_snapshot()?;
                             let rows = super::deleted::project_deleted_chat(
                                 &capture,
@@ -315,7 +322,7 @@ impl Worker {
                         CaptureExportSelection::Attachment { path, .. } => capture
                             .export_attachment_cancellable(&path, &destination, &cancelled)?,
                     }
-                    Ok(destination)
+                    Ok(staged)
                 })();
             let result = match outcome {
                 Ok(path) => Ok(Some(path)),
@@ -330,15 +337,35 @@ impl Worker {
     pub(super) fn capture_export_finished(
         &mut self,
         request: u64,
-        result: Result<Option<PathBuf>, String>,
+        result: Result<Option<StagedExport>, String>,
     ) {
-        if self
+        if let Some(job) = self
             .capture_export
             .job
-            .as_ref()
-            .is_some_and(|job| job.request == request)
+            .take_if(|job| job.request == request)
         {
-            self.capture_export.job = None;
+            let result = result.and_then(|staged| {
+                let Some(staged) = staged else {
+                    return Ok(None);
+                };
+                if job.cancelled.load(Ordering::Acquire)
+                    || self.capture_export_chats(&job.selection).ok().as_ref() != Some(&job.chats)
+                {
+                    return Ok(None);
+                }
+                if let CaptureExportSelection::Attachment { path, .. } = &job.selection
+                    && !self.capture.as_ref().is_some_and(|capture| {
+                        capture
+                            .attachment_in_chats(path, &job.chats)
+                            .unwrap_or(false)
+                    })
+                {
+                    return Ok(None);
+                }
+                staged
+                    .publish(false, &self.export_allowed, self.chat_export.generation)
+                    .map_err(|_| "Could not publish the export".into())
+            });
             self.emit(Event::CaptureExportFinished { request, result });
         }
     }
@@ -453,6 +480,33 @@ mod tests {
         assert!(transcript.contains("Synthetic revision 299."));
         assert_eq!(transcript.matches(" · Deleted\n").count(), 110);
         assert_eq!(transcript.matches(" · Context\n").count(), 2);
+    }
+
+    #[test]
+    fn only_a_still_authorized_capture_selection_can_publish_staged_plaintext() {
+        let (mut worker, _, _, _) = worker();
+        let chat = "123@s.whatsapp.net";
+        worker.archive.ensure_chat(chat, "Synthetic").unwrap();
+        for selection in [
+            CaptureExportSelection::DeletedChat(chat.into()),
+            CaptureExportSelection::Chats(vec![chat.into()]),
+        ] {
+            let folder = tempfile::tempdir().unwrap();
+            let target = folder.path().join("export");
+            let stage = crate::backend::StagedExport::new(target.clone()).unwrap();
+            std::fs::create_dir(stage.payload()).unwrap();
+            worker.archive.set_locked(chat, false).unwrap();
+            worker.capture_export.job = Some(Job {
+                request: 9,
+                selection,
+                chats: vec![chat.into()],
+                cancelled: Arc::new(AtomicBool::new(false)),
+                task: None,
+            });
+            worker.archive.set_locked(chat, true).unwrap();
+            worker.capture_export_finished(9, Ok(Some(stage)));
+            assert!(!target.exists());
+        }
     }
 
     #[test]
