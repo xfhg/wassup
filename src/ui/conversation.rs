@@ -2645,6 +2645,7 @@ struct View<'a> {
     account_receipts_off: bool,
     poll_voting: &'a HashSet<(ChatId, String)>,
     interactive_pending: &'a HashSet<(ChatId, String)>,
+    missing_messages: &'a HashMap<ChatId, HashSet<String>>,
     /// Whether this chat is selecting whole messages.
     selecting: bool,
     anchor: Option<&'a str>,
@@ -2682,6 +2683,18 @@ struct View<'a> {
 }
 
 impl View<'_> {
+    fn missing_quote_notice(
+        &self,
+        quoted: &crate::model::Quoted,
+    ) -> Option<std::borrow::Cow<'static, str>> {
+        self.missing_messages
+            .get(quoted.chat.as_ref().unwrap_or(&self.chat.id))
+            .is_some_and(|ids| ids.contains(&quoted.id))
+            .then(|| {
+                crate::i18n::gettext(self.locale, "Original message unavailable on this computer")
+            })
+    }
+
     fn sticker_origin(&self, message: &Message) -> crate::model::StickerMessage {
         crate::model::StickerMessage {
             account: self.account.clone(),
@@ -3107,6 +3120,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         account_receipts_off: app.account_receipts_off,
         poll_voting: &app.poll_voting,
         interactive_pending: &app.interactive_sending,
+        missing_messages: &app.missing_messages,
         selecting: app
             .selection
             .as_ref()
@@ -4011,16 +4025,21 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
                             let unread = divider.as_ref().is_some_and(|(id, ..)| row_contains(id));
                             let quoted = members.iter().find_map(|member| member.quoted.as_ref());
                             let reply = quoted.map(|quoted| {
+                                let mut summary = markup::plain(
+                                    &quoted.summary_in(view.locale),
+                                    &quote_mentions(&view, quoted),
+                                );
+                                if let Some(notice) = view.missing_quote_notice(quoted) {
+                                    summary.push_str(". ");
+                                    summary.push_str(&notice);
+                                }
                                 (
                                     quoted_sender_name(
                                         &view,
                                         quoted,
                                         &crate::i18n::gettext(view.locale, "You"),
                                     ),
-                                    markup::plain(
-                                        &quoted.summary_in(view.locale),
-                                        &quote_mentions(&view, quoted),
-                                    ),
+                                    summary,
                                 )
                             });
                             let all_reactions: Vec<_> = members
@@ -6238,6 +6257,16 @@ fn quote_block(
                     ui.spacing_mut().item_spacing.y = 1.0;
                     widgets::rich_text(ui, &who, theme::semibold(12.5), colours.name);
                     widgets::rich_text(ui, &summary, theme::regular(12.5), colours.text);
+                    if let Some(notice) = view.missing_quote_notice(quoted) {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(notice)
+                                    .font(theme::regular(12.5))
+                                    .color(colours.text),
+                            )
+                            .wrap(),
+                        );
+                    }
                 },
             );
         })
@@ -7113,6 +7142,7 @@ pub(crate) fn list_menu(
         connected: app.link.is_connected(),
         poll_voting: &app.poll_voting,
         interactive_pending: &app.interactive_sending,
+        missing_messages: &app.missing_messages,
         // Nothing scrolls, highlights, or selects in a list row.
         anchor: None,
         open_menu: None,
@@ -12857,6 +12887,7 @@ mod tests {
             connected: false,
             poll_voting: &app.poll_voting,
             interactive_pending: &app.interactive_sending,
+            missing_messages: &app.missing_messages,
             anchor: None,
             open_menu: None,
             reaction: None,

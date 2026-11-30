@@ -8601,17 +8601,16 @@ mod tests {
     /// not move the list.
     #[test]
     fn the_archives_error_replaces_replied_message_not_found() {
-        for error in [
-            "This message is not stored on this computer",
-            "Could not read the chat: fixture",
-        ] {
+        for storage_error in [None, Some("Could not read the chat: fixture")] {
+            let error = storage_error.unwrap_or("This message is not stored on this computer");
             let (mut on, target) = on_a_reply_not_loaded();
             press_key(&mut on.app, &on.ctx, egui::Key::G, egui::Modifiers::NONE);
             on.app.announcer = Default::default();
             on.events
                 .send(crate::backend::Event::HistoryUnavailable {
                     chat: on.chat.clone(),
-                    error: error.into(),
+                    message: target.id.clone(),
+                    error: storage_error.map(str::to_owned),
                 })
                 .unwrap();
             // Frame by frame: "not found" would come in a frame after the
@@ -8623,6 +8622,10 @@ mod tests {
             }
             assert!(spoken.contains(error), "{spoken}");
             assert!(!spoken.contains("Replied message not found"), "{spoken}");
+            assert_eq!(
+                on.app.toasts.iter().any(|toast| toast.message == error),
+                storage_error.is_some(),
+            );
             assert_eq!(current_message(&on), "key-fixture");
             deliver(&mut on, vec![target]);
             assert_eq!(
@@ -8631,6 +8634,60 @@ mod tests {
                 "{error}: the wait ended"
             );
         }
+    }
+
+    #[test]
+    fn a_missing_original_is_marked_only_inside_its_quote_until_it_arrives() {
+        const NOTICE: &str = "Original message unavailable on this computer";
+        let (mut on, target) = on_a_reply_not_loaded();
+        let notice_positions = |app: &mut App, ctx: &egui::Context| {
+            frame_sized(app, ctx, 780.0, Vec::new())
+                .into_iter()
+                .filter_map(|clipped| match clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == NOTICE => {
+                        Some(egui::Rect::from_min_size(text.pos, text.galley.size()).center())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        on.click(Part::Named("quote"));
+        assert!(
+            on.app
+                .backend
+                .take_demo_commands()
+                .iter()
+                .any(|command| matches!(
+                    command, crate::backend::Command::LoadUntil { chat, id, .. }
+                        if chat == &on.chat && id == &target.id
+                ))
+        );
+        for chat in ["other@s.whatsapp.net", on.chat.as_str()] {
+            on.events
+                .send(crate::backend::Event::HistoryUnavailable {
+                    chat: chat.into(),
+                    message: target.id.clone(),
+                    error: None,
+                })
+                .unwrap();
+            render(&mut on.app, &on.ctx);
+            let labels = notice_positions(&mut on.app, &on.ctx);
+            if chat == on.chat {
+                let quote =
+                    crate::ui::conversation::bubble_id(&on.chat, "key-fixture").with("quote");
+                let bounds = on
+                    .ctx
+                    .data(|data| data.get_temp::<egui::Rect>(quote))
+                    .unwrap();
+                assert_eq!(labels.len(), 1);
+                assert!(bounds.contains(labels[0]));
+            } else {
+                assert!(labels.is_empty());
+            }
+            assert!(on.app.toasts.is_empty());
+        }
+        deliver(&mut on, vec![target]);
+        assert!(notice_positions(&mut on.app, &on.ctx).is_empty());
     }
 
     /// An error that is not the answer to G's own request, such as a failed

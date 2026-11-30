@@ -2218,6 +2218,7 @@ impl Worker {
                     | Event::ChatHits { .. }
                     | Event::ChatUpdated(_)
                     | Event::Messages { .. }
+                    | Event::OriginalAvailability(_)
                     | Event::MessageUpdated(_)
                     | Event::Incoming { .. }
                     | Event::Contacts(_)
@@ -2235,6 +2236,28 @@ impl Worker {
             )
         {
             return;
+        }
+        // Resolve quoted originals against the archive, including messages
+        // outside the loaded page. Send one set of answers with this repaint.
+        let rows: &[Message] = match &event {
+            Event::Messages { messages, .. } => messages,
+            Event::MessageUpdated(message) => std::slice::from_ref(message),
+            _ => &[],
+        };
+        let mut originals = HashMap::new();
+        for row in rows {
+            if let Some(quote) = &row.quoted {
+                let chat = quote.chat.as_ref().unwrap_or(&row.chat);
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    originals.entry((chat.clone(), quote.id.clone()))
+                    && let Ok(Some(stored)) = self.archive.quote_stored(chat, &quote.id, &row.chat)
+                {
+                    entry.insert(stored);
+                }
+            }
+        }
+        if !originals.is_empty() {
+            let _ = self.events.send(Event::OriginalAvailability(originals));
         }
         let _ = self.events.send(event);
         self.waker.wake();
@@ -2269,7 +2292,24 @@ impl Worker {
             .find(Message::known_to_phone))
     }
 
-    /// Stars or unstars one message for every linked device.
+    /// A menu or selection can outlive the archived row it referred to.
+    fn message_for_action(&self, chat: &str, id: &str) -> Option<Message> {
+        match self.archive.message(chat, id) {
+            Ok(Some(row)) => Some(row),
+            Ok(None) => {
+                self.emit(Event::OriginalAvailability(HashMap::from([(
+                    (chat.to_owned(), id.to_owned()),
+                    false,
+                )])));
+                None
+            }
+            Err(error) => {
+                self.emit(Event::Error(format!("Could not read the chat: {error}")));
+                None
+            }
+        }
+    }
+
     fn next_star_generation(&mut self, chat: &str, id: &str) -> u64 {
         let slot = self
             .star_generation
@@ -2279,13 +2319,12 @@ impl Worker {
         *slot
     }
 
+    /// Stars or unstars one message for every linked device.
     fn set_star(&mut self, chat: ChatId, id: String, starred: bool) {
         let generation = self.next_star_generation(&chat, &id);
         let session = self.star_session;
         let commands = self.commands.clone();
         let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(&chat)) else {
-            // The batch counts every attempt, so a refusal it never heard
-            // about would leave its toast open. Report it like any other.
             let _ = commands.send(Command::Starred {
                 chat,
                 message: id,
@@ -2296,15 +2335,7 @@ impl Worker {
             });
             return;
         };
-        let Ok(Some(target)) = self.archive.message(&chat, &id) else {
-            let _ = commands.send(Command::Starred {
-                chat,
-                message: id,
-                starred,
-                generation,
-                session,
-                result: Err("This message is not on this computer".to_owned()),
-            });
+        let Some(target) = self.message_for_action(&chat, &id) else {
             return;
         };
         let from_me = target.from_me;
@@ -10788,12 +10819,7 @@ impl Worker {
         message_id: &str,
         to_chat: &ChatId,
     ) -> Option<(String, wa::Message, Option<u32>)> {
-        let Ok(Some(mut source)) = self.archive.message(from_chat, message_id) else {
-            self.emit(Event::Error(
-                "This message is not stored on this computer".to_owned(),
-            ));
-            return None;
-        };
+        let mut source = self.message_for_action(from_chat, message_id)?;
         if matches!(
             source.content,
             Content::Revoked
@@ -12018,18 +12044,20 @@ impl Worker {
         )) {
             return;
         }
-        let Ok(Some(target)) = self.archive.message(&chat, &id) else {
-            self.emit(Event::HistoryUnavailable {
-                chat: chat.clone(),
-                error: "This message is not stored on this computer".to_owned(),
-            });
-            return;
-        };
-        match self
-            .archive
-            .messages_range(&chat, target.timestamp, (before.0, &before.1), 2000)
-        {
-            Ok(mut messages) => {
+        let page = self.archive.message(&chat, &id).and_then(|target| {
+            target
+                .map(|target| {
+                    self.archive.messages_range(
+                        &chat,
+                        target.timestamp,
+                        (before.0, &before.1),
+                        2000,
+                    )
+                })
+                .transpose()
+        });
+        match page {
+            Ok(Some(mut messages)) => {
                 for message in &mut messages {
                     self.polish(message);
                 }
@@ -12040,12 +12068,12 @@ impl Worker {
                     complete: false,
                 });
             }
-            // As for a message not stored: the chat stops waiting for older
-            // history, and the replied-message jump (G) waiting on this
-            // request hears why.
-            Err(error) => self.emit(Event::HistoryUnavailable {
+            result => self.emit(Event::HistoryUnavailable {
                 chat,
-                error: format!("Could not read the chat: {error}"),
+                message: id,
+                error: result
+                    .err()
+                    .map(|error| format!("Could not read the chat: {error}")),
             }),
         }
     }
@@ -13085,17 +13113,7 @@ impl Worker {
             });
             return;
         };
-        let Ok(Some(target)) = self.archive.message(&chat, &id) else {
-            let _ = commands.send(Command::MessagePinned {
-                chat,
-                message: id,
-                pinned,
-                at: now,
-                generation,
-                session,
-                expires_at: now + PIN_SECS,
-                result: Err("This message is not stored on this computer".to_owned()),
-            });
+        let Some(target) = self.message_for_action(&chat, &id) else {
             return;
         };
         let from_me = target.from_me;
@@ -18599,10 +18617,47 @@ mod tests {
         assert!(worker.withheld_pages.is_empty());
     }
 
-    /// History toward a replied message that cannot be read answers with
-    /// one event that carries the error: the chat stops waiting for older
-    /// history, and the jump that asked hears that error and nothing else,
-    /// however the window's frames split the events.
+    #[test]
+    fn a_quote_page_checks_the_archive_without_exposing_a_locked_source() {
+        let (worker, events, _, _) = receipt_tests::worker();
+        let source = "1@s.whatsapp.net";
+        let destination = "2@s.whatsapp.net";
+        worker.archive.ensure_chat(source, "Fixture").unwrap();
+        let original = crate::archive::tests::message(source, "original", 1, false);
+        let mut reply = crate::archive::tests::message(destination, "reply", 2, false);
+        reply.quoted = Some(Quoted {
+            chat: Some(source.into()),
+            id: original.id.clone(),
+            sender: source.into(),
+            sender_name: None,
+            summary: "Quoted text".into(),
+            labelled: None,
+            mentions: vec![],
+        });
+        let check = |stored: Option<bool>| {
+            worker.emit(Event::Messages {
+                chat: destination.into(),
+                messages: vec![reply.clone()],
+                older: false,
+                complete: true,
+            });
+            if let Some(stored) = stored {
+                assert!(
+                    matches!(events.try_recv(), Ok(Event::OriginalAvailability(rows))
+                    if rows == HashMap::from([((source.into(), original.id.clone()), stored)]))
+                );
+            }
+            assert!(matches!(events.try_recv(), Ok(Event::Messages { .. })));
+            assert!(events.try_recv().is_err());
+        };
+        check(Some(false));
+        worker.archive.insert_message(&original, None).unwrap();
+        check(Some(true));
+        worker.archive.set_locked(source, true).unwrap();
+        check(None);
+    }
+
+    /// A missing target and a storage failure both end the exact lookup that asked.
     #[test]
     fn a_failed_read_toward_a_message_answers_with_its_error_in_one_event() {
         let (mut worker, events, _, _) = receipt_tests::worker();
@@ -18620,22 +18675,22 @@ mod tests {
             .archive
             .execute_for_tests("UPDATE messages SET content = x'00' WHERE id = 'second'");
         let _: Vec<_> = events.try_iter().collect();
-        for (id, unread) in [
-            ("first", "Could not read the chat"),
-            ("gone", "This message is not stored on this computer"),
-        ] {
+        for (id, missing) in [("first", false), ("second", false), ("gone", true)] {
             worker.load_until(GROUP.into(), id.into(), (300, "third".into()));
-            let answer: Vec<String> = events
-                .try_iter()
-                .filter_map(|event| match event {
-                    Event::Messages { chat, .. } if chat == GROUP => Some("page".to_owned()),
-                    Event::HistoryUnavailable { chat, error } if chat == GROUP => Some(error),
-                    Event::Error(error) => Some(format!("separate error: {error}")),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(answer.len(), 1, "{id}: {answer:?}");
-            assert!(answer[0].starts_with(unread), "{id}: {answer:?}");
+            let Event::HistoryUnavailable {
+                chat,
+                message,
+                error,
+            } = events.try_recv().unwrap()
+            else {
+                panic!("expected a scoped history result for {id}");
+            };
+            assert_eq!((chat.as_str(), message.as_str()), (GROUP, id));
+            assert_eq!(error.is_none(), missing);
+            if let Some(error) = error {
+                assert!(error.starts_with("Could not read the chat"));
+            }
+            assert!(events.try_recv().is_err());
         }
     }
 
@@ -28160,6 +28215,32 @@ mod chat_removal_tests {
             Some(3)
         );
         assert!(worker.archive.starred_ids(CHAT).unwrap().contains("m1"));
+    }
+
+    #[tokio::test]
+    async fn actions_on_missing_rows_report_only_their_source_message() {
+        let (mut worker, events, _, _) = receipt_tests::worker();
+        let root = tempfile::tempdir().unwrap();
+        let store = whatsapp_rust::store::SqliteStore::open(
+            root.path().join("session.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let bot = Bot::builder().with_backend(store).build().await.unwrap();
+        worker.client = Some(bot.client());
+        worker.set_star(CHAT.into(), "star".into(), true);
+        worker.set_pin(CHAT.into(), "pin".into(), true);
+        assert!(
+            worker
+                .forward_job(&CHAT.into(), "forward", &"other@s.whatsapp.net".into())
+                .is_none()
+        );
+        for expected in ["star", "pin", "forward"] {
+            assert!(
+                matches!(events.try_recv(), Ok(Event::OriginalAvailability(rows)) if rows == HashMap::from([((CHAT.into(), expected.into()), false)]))
+            );
+        }
+        assert!(events.try_recv().is_err());
     }
 
     #[tokio::test]

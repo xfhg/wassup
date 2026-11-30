@@ -2092,6 +2092,7 @@ impl App {
         self.receipts_watch = None;
         self.unread_divider = None;
         self.scroll_anchor = None;
+        self.jump_highlight = None;
         self.dialog = None;
         self.player.stop();
         self.video.stop();
@@ -2873,6 +2874,7 @@ impl App {
         self.leave_chat(id);
         self.chats.retain(|chat| chat.id != id);
         self.conversations.remove(id);
+        self.missing_messages.remove(id);
         // The recorded places belong to the account on screen, and chat ids
         // repeat across accounts.
         if !self.events_hidden {
@@ -4211,6 +4213,14 @@ impl App {
                 {
                     self.backend.send(Command::LoadCallLog);
                 }
+                if let Some(missing) = self.missing_messages.get_mut(&chat) {
+                    for message in &messages {
+                        missing.remove(&message.id);
+                    }
+                    if missing.is_empty() {
+                        self.missing_messages.remove(&chat);
+                    }
+                }
                 let conversation = self.conversations.entry(chat.clone()).or_default();
                 let was_empty = conversation.messages.is_empty();
                 let messages_empty = messages.is_empty();
@@ -4242,27 +4252,15 @@ impl App {
                     if bare {
                         self.fetch_older(&chat, false);
                     }
-                    // After the first page, load toward a pending search anchor once.
-                    if !older && let Some(anchor) = self.scroll_anchor.clone() {
-                        let load = self.conversations.get_mut(&chat).and_then(|conversation| {
-                            if conversation.message(&anchor).is_none()
-                                && !conversation.loading_older
-                            {
-                                conversation.messages.first().map(|oldest| {
-                                    conversation.loading_older = true;
-                                    (oldest.timestamp, oldest.id.clone())
-                                })
-                            } else {
-                                None
-                            }
-                        });
-                        if let Some(before) = load {
-                            self.backend.send(Command::LoadUntil {
-                                chat,
-                                id: anchor,
-                                before,
-                            });
-                        }
+                    // Only an explicit jump needs an archive lookup. Ordinary
+                    // scroll anchors keep the viewport steady during paging.
+                    if !older
+                        && let Some(jump) = &self.jump_highlight
+                        && jump.chat == chat
+                        && self.scroll_anchor.as_ref() == Some(&jump.message)
+                    {
+                        let id = jump.message.clone();
+                        self.load_until(&chat, &id);
                     }
                 }
             }
@@ -4460,6 +4458,9 @@ impl App {
             }
             Event::MessageUpdated(message) => {
                 let message = *message;
+                if let Some(missing) = self.missing_messages.get_mut(&message.chat) {
+                    missing.remove(&message.id);
+                }
                 // The starred panel holds its own copy. An edit has to
                 // replace that row, or the open list keeps the old text.
                 let in_starred = self.starred.iter().any(|entry| {
@@ -5260,29 +5261,73 @@ impl App {
                 };
                 self.toast_error(shown);
             }
-            Event::HistoryUnavailable { chat, error } => {
-                // The replied message's own request, asked before this
-                // answer came, failed: its wait ends, and the error alone is
-                // said. Another request's answer leaves the wait as an empty
-                // page does.
-                let answer = live
-                    && self
-                        .pending_follow
-                        .as_ref()
-                        .is_some_and(|pending| pending.chat == chat && pending.asked);
-                self.apply_backend_event(
-                    Event::Messages {
-                        chat,
-                        messages: Vec::new(),
-                        older: true,
-                        complete: false,
-                    },
-                    live,
-                );
-                if answer {
-                    self.pending_follow = None;
+            Event::OriginalAvailability(originals) => {
+                for ((chat, message), stored) in originals {
+                    if !stored {
+                        self.missing_messages
+                            .entry(chat)
+                            .or_default()
+                            .insert(message);
+                    } else if let Some(missing) = self.missing_messages.get_mut(&chat) {
+                        missing.remove(&message);
+                    }
                 }
-                self.apply_backend_event(Event::Error(error), live);
+            }
+            Event::HistoryUnavailable {
+                chat,
+                message,
+                error,
+            } => {
+                if error.is_none() {
+                    self.missing_messages
+                        .entry(chat.clone())
+                        .or_default()
+                        .insert(message.clone());
+                }
+                if let Some(conversation) = self.conversations.get_mut(&chat) {
+                    conversation.loading_older = false;
+                }
+                if !live || self.open_chat.as_ref() != Some(&chat) {
+                    return;
+                }
+                let jump = self
+                    .jump_highlight
+                    .as_ref()
+                    .is_some_and(|jump| jump.chat == chat && jump.message == message);
+                if jump {
+                    self.jump_highlight = None;
+                    if self.scroll_anchor.as_ref() == Some(&message) {
+                        self.scroll_anchor = None;
+                    }
+                }
+                let followed = self
+                    .pending_follow
+                    .as_ref()
+                    .is_some_and(|pending| pending.chat == chat && pending.message == message);
+                if followed {
+                    self.pending_follow = None;
+                    if error.is_none() {
+                        self.announcer.say(
+                            crate::announcer::Category::Status,
+                            crate::i18n::gettext(
+                                self.locale,
+                                "This message is not stored on this computer",
+                            ),
+                        );
+                    }
+                } else if self
+                    .pending_follow
+                    .as_ref()
+                    .is_some_and(|pending| !pending.asked)
+                {
+                    // The reader picked another reply while this lookup was in flight.
+                    self.settle_pending_follow(&chat, false, false);
+                }
+                if (jump || followed)
+                    && let Some(error) = error
+                {
+                    self.toast_error(error);
+                }
             }
             Event::AccountRemoved => {}
             Event::ArchiveFailed { archived, failure } => {
@@ -5458,6 +5503,7 @@ impl App {
                 self.notifications.clear_account(&account);
                 self.chats.clear();
                 self.conversations.clear();
+                self.missing_messages.clear();
                 self.contacts.clear();
                 self.avatars.clear();
                 self.starred.clear();
@@ -6676,6 +6722,7 @@ impl App {
             self.composer_tools_open = false;
             self.emoji_jump = None;
             self.jump_highlight = None;
+            self.scroll_anchor = None;
             if let Some(previous) = self.open_chat.take() {
                 self.save_attachment_draft(&previous);
                 let draft = std::mem::take(&mut self.composer);
@@ -8271,27 +8318,7 @@ impl App {
                 // Keep the search result, not the chat end, in view.
                 self.scroll_to_bottom = false;
                 self.at_bottom = false;
-                self.scroll_anchor = Some(message.clone());
-                self.jump_highlight = Some(JumpHighlight::new(chat.clone(), message.clone()));
-                self.follow_message(&chat, &message);
-                let load = {
-                    let conversation = self.conversations.entry(chat.clone()).or_default();
-                    if conversation.message(&message).is_none() && !conversation.loading_older {
-                        conversation.messages.first().map(|oldest| {
-                            conversation.loading_older = true;
-                            (oldest.timestamp, oldest.id.clone())
-                        })
-                    } else {
-                        None
-                    }
-                };
-                if let Some(before) = load {
-                    self.backend.send(Command::LoadUntil {
-                        chat,
-                        id: message,
-                        before,
-                    });
-                }
+                self.scroll_to_message(message, true);
             }
             Action::CloseChat => {
                 self.close_info();
@@ -25618,6 +25645,72 @@ mod tests {
         );
         app.open_chat(bob.into());
         assert_eq!(app.jump_highlight, None);
+    }
+
+    #[test]
+    fn opening_a_chat_never_looks_up_the_previous_chats_scroll_position() {
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let (first, second) = ("1@s.whatsapp.net", "2@s.whatsapp.net");
+        for chat in [first, second] {
+            app.chats.push(Chat::new(chat.into(), "Fixture".into()));
+        }
+        app.open_chat(first.into());
+        app.conversations
+            .get_mut(first)
+            .unwrap()
+            .merge(vec![message(first, "first-page", 1)], false);
+        app.load_older(first, false);
+        assert_eq!(app.scroll_anchor.as_deref(), Some("first-page"));
+        app.open_chat(second.into());
+        app.apply_backend_event(
+            Event::Messages {
+                chat: second.into(),
+                messages: vec![message(second, "second-page", 2)],
+                older: false,
+                complete: true,
+            },
+            true,
+        );
+        assert!(
+            !std::iter::from_fn(|| commands.try_recv().ok())
+                .any(|cmd| matches!(cmd, Command::LoadUntil { .. }))
+        );
+        assert!(app.scroll_anchor.is_none());
+    }
+
+    #[test]
+    fn another_accounts_missing_original_does_not_end_the_visible_jump() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _) = two_accounts(directory.path());
+        let (backend, _, events) = Backend::recording_with_events();
+        app.accounts[1].backend = backend;
+        let chat = "1@s.whatsapp.net";
+        for account in &mut app.accounts {
+            account.open_chat = Some(chat.into());
+            account
+                .conversations
+                .entry(chat.into())
+                .or_default()
+                .loading_older = true;
+        }
+        let jump = JumpHighlight::new(chat.into(), "original".into());
+        app.jump_highlight = Some(jump.clone());
+        events
+            .send(Event::HistoryUnavailable {
+                chat: chat.into(),
+                message: jump.message.clone(),
+                error: None,
+            })
+            .unwrap();
+        app.handle_events();
+        assert!(app.toasts.is_empty());
+        assert_eq!(app.jump_highlight.as_ref(), Some(&jump));
+        assert!(app.conversations[chat].loading_older);
+        assert!(app.missing_messages.is_empty());
+        assert!(!app.accounts[1].conversations[chat].loading_older);
+        assert!(app.accounts[1].missing_messages[chat].contains(&jump.message));
     }
 
     #[test]

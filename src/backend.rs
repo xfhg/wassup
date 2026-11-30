@@ -1621,14 +1621,14 @@ pub enum Event {
         older: bool,
         complete: bool,
     },
-    /// History toward a message (`Command::LoadUntil`) that could not be
-    /// read, and why. It ends the chat's wait for older history as an empty
-    /// older page does, and is one event so that the replied-message jump
-    /// waiting on it says this error alone, never "not found" before it.
+    /// A failed `LoadUntil`. A missing target has no storage error.
     HistoryUnavailable {
         chat: ChatId,
-        error: String,
+        message: String,
+        error: Option<String>,
     },
+    /// Confirmed local availability of the originals referenced by a page or action.
+    OriginalAvailability(std::collections::HashMap<(ChatId, String), bool>),
     MessageUpdated(Box<Message>),
     ChatExportProgress {
         request: u64,

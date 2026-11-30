@@ -702,6 +702,10 @@ protocol. These notes are for coding agents and new contributors.
   chat until it answers or the link reconnects. A chunk saying nothing more
   remains on the phone sets `chats.history_start`, and that chat is not
   asked again.
+  An archive lookup for a missing original identifies its account, chat and
+  message. Show “Original message unavailable on this computer” under quotes
+  of that original until it arrives. A missing row never raises a global
+  notification. Switching chats discards the previous chat's scroll anchor.
   `ReloadHistory` requests before a selected archived message to repair gaps
   inside existing history, even after reaching the chat's start. History keeps
   edited snapshots under the protocol target id, even when the outer envelope

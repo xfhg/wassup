@@ -2695,6 +2695,23 @@ impl Archive {
         Ok(oldest)
     }
 
+    /// Checks a quoted original without decoding its body. A cross-chat
+    /// reference does not disclose whether a locked source has the row.
+    pub(crate) fn quote_stored(
+        &self,
+        source: &str,
+        id: &str,
+        quoting_chat: &str,
+    ) -> Result<Option<bool>> {
+        self.connection
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE chat = ?1 AND id = ?2)
+             WHERE ?1 = ?3 OR NOT EXISTS(SELECT 1 FROM chats WHERE id = ?1 AND locked = 1)",
+            )?
+            .query_row(params![source, id, quoting_chat], |row| row.get(0))
+            .optional()
+    }
+
     pub fn message(&self, chat: &str, id: &str) -> Result<Option<Message>> {
         let mut statement = self.connection.prepare(
             "SELECT sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, thumbnail, mentions, forwarded, delivered_at, read_at, history_order
